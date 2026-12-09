@@ -194,8 +194,26 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
       const client = await activePool.connect();
       try {
         await client.query(`
+          CREATE TABLE IF NOT EXISTS painelfix_users (
+            id TEXT PRIMARY KEY,
+            full_name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE,
+            username TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+
+          CREATE TABLE IF NOT EXISTS painelfix_sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES painelfix_users(id) ON DELETE CASCADE,
+            expires_at TIMESTAMPTZ NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+
           CREATE TABLE IF NOT EXISTS painelfix_presets (
             id TEXT PRIMARY KEY,
+            user_id TEXT,
             name TEXT NOT NULL,
             description TEXT NOT NULL DEFAULT '',
             sign_mode TEXT NOT NULL DEFAULT 'led',
@@ -208,6 +226,7 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
 
           CREATE TABLE IF NOT EXISTS painelfix_fonts (
             id TEXT PRIMARY KEY,
+            user_id TEXT,
             name TEXT NOT NULL,
             font_family TEXT NOT NULL,
             category TEXT NOT NULL DEFAULT 'custom',
@@ -221,6 +240,7 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
 
           CREATE TABLE IF NOT EXISTS painelfix_signs (
             id TEXT PRIMARY KEY,
+            user_id TEXT,
             title TEXT NOT NULL,
             line_number TEXT NOT NULL DEFAULT '',
             primary_destination TEXT NOT NULL DEFAULT '',
@@ -238,6 +258,7 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
 
           CREATE TABLE IF NOT EXISTS painelfix_exports (
             id BIGSERIAL PRIMARY KEY,
+            user_id TEXT,
             sign_id TEXT,
             output_filename TEXT NOT NULL,
             width INTEGER NOT NULL,
@@ -249,12 +270,26 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
 
           CREATE TABLE IF NOT EXISTS painelfix_revisions (
             id TEXT PRIMARY KEY,
+            user_id TEXT,
             sign_id TEXT NOT NULL,
             label TEXT NOT NULL,
             file_name TEXT NOT NULL DEFAULT '',
             state_json JSONB NOT NULL,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
+
+          ALTER TABLE painelfix_presets ADD COLUMN IF NOT EXISTS user_id TEXT;
+          ALTER TABLE painelfix_fonts ADD COLUMN IF NOT EXISTS user_id TEXT;
+          ALTER TABLE painelfix_signs ADD COLUMN IF NOT EXISTS user_id TEXT;
+          ALTER TABLE painelfix_exports ADD COLUMN IF NOT EXISTS user_id TEXT;
+          ALTER TABLE painelfix_revisions ADD COLUMN IF NOT EXISTS user_id TEXT;
+
+          CREATE INDEX IF NOT EXISTS idx_painelfix_presets_user ON painelfix_presets(user_id);
+          CREATE INDEX IF NOT EXISTS idx_painelfix_fonts_user ON painelfix_fonts(user_id);
+          CREATE INDEX IF NOT EXISTS idx_painelfix_signs_user ON painelfix_signs(user_id);
+          CREATE INDEX IF NOT EXISTS idx_painelfix_exports_user ON painelfix_exports(user_id);
+          CREATE INDEX IF NOT EXISTS idx_painelfix_revisions_user ON painelfix_revisions(user_id);
+          CREATE INDEX IF NOT EXISTS idx_painelfix_sessions_expires ON painelfix_sessions(expires_at);
         `);
 
         for (const preset of DEFAULT_PRESET_SEEDS) {

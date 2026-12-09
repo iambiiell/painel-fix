@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AuthScreen } from './components/AuthScreen';
 import { CanvasPreview, CanvasToolMode } from './components/CanvasPreview';
 import { HeaderBar } from './components/HeaderBar';
 import { SidebarControls, SidebarTab } from './components/SidebarControls';
@@ -14,6 +15,8 @@ import {
   presetToDbRecord,
 } from './data/presets';
 import {
+  AuthResponse,
+  AuthUser,
   BatchSignItem,
   CustomBackgroundConfig,
   DbExportRecord,
@@ -36,6 +39,8 @@ import {
 } from './types/sign';
 import {
   ApiOfflineError,
+  ApiUnauthorizedError,
+  clearAuthToken,
   createExportRecord,
   createRevision,
   deleteFont,
@@ -48,6 +53,11 @@ import {
   fetchPresets,
   fetchRevisions,
   fetchSigns,
+  getAuthToken,
+  isForceOfflineMode,
+  logoutAccount,
+  setAuthToken,
+  setForceOfflineMode,
   syncWorkspace,
   updateSign,
   upsertFont,
@@ -73,6 +83,7 @@ import {
 import {
   addDeletedSignId,
   applyExportProfileToState,
+  clearLocalUserWorkspaceCache,
   compactStateForRevision,
   createProfileFromState,
   dbSignToBatchItem,
@@ -183,7 +194,12 @@ function hasSavedLocalBatchWorkspace(): boolean {
 }
 
 export default function App() {
-  const [hadSavedBatchOnBoot] = useState(() => hasSavedLocalBatchWorkspace());
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [guestLocalMode, setGuestLocalMode] = useState<boolean>(() => isForceOfflineMode());
+  const [showAuthOverlay, setShowAuthOverlay] = useState<boolean>(false);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+
+  const hasLocalWorkspaceRef = useRef<boolean>(hasSavedLocalBatchWorkspace());
   const [initialWorkspace] = useState(() => loadBatchWorkspace());
   const [batchItems, setBatchItems] = useState<BatchSignItem[]>(initialWorkspace.items);
   const [activeBatchId, setActiveBatchId] = useState<string>(initialWorkspace.activeItemId);
@@ -216,7 +232,7 @@ export default function App() {
   const [pendingDuplicateFonts, setPendingDuplicateFonts] = useState<DuplicateFontCandidate[]>([]);
   const [bgImage, setBgImage] = useState<HTMLImageElement | null>(null);
 
-  const [syncStatus, setSyncStatus] = useState<SyncStatus>('syncing');
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('offline');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
 
@@ -239,8 +255,17 @@ export default function App() {
   const syncInFlightRef = useRef(false);
   const skipNextLocalPersistSyncRef = useRef(false);
 
+  const fallbackActiveItemRef = useRef<BatchSignItem | null>(null);
   const activeItem =
-    batchItems.find((item) => item.id === activeBatchId) ?? batchItems[0];
+    batchItems.find((item) => item.id === activeBatchId) ??
+    batchItems[0] ??
+    (fallbackActiveItemRef.current ??= {
+      id: `sign-${Date.now()}`,
+      fileName: 'letreiro_proton_bus',
+      hasCustomFileName: false,
+      state: createInitialState(),
+      updatedAt: Date.now(),
+    });
   const state = activeItem.state;
 
   const markSignDirty = useCallback((id: string) => {
@@ -417,43 +442,67 @@ export default function App() {
   }, [handleUndo, handleRedo]);
 
   const applyRemoteFonts = useCallback(async (dbFonts: Awaited<ReturnType<typeof fetchFonts>>) => {
-    const customRecords = dbFonts.filter(
-      (r) => r.is_active !== false && (r.source_type === 'upload' || r.category === 'custom')
-    );
-    const loadedCustoms = (
-      await Promise.all(customRecords.map((rec) => loadCustomFontFromRecord(rec)))
-    ).filter((f): f is FontOption => f !== null);
+    try {
+      const safeFonts = Array.isArray(dbFonts) ? dbFonts : [];
+      const customRecords = safeFonts.filter(
+        (r) => r && r.is_active !== false && (r.source_type === 'upload' || r.category === 'custom')
+      );
+      const loadedCustoms = (
+        await Promise.all(customRecords.map((rec) => loadCustomFontFromRecord(rec).catch(() => null)))
+      ).filter((f): f is FontOption => f !== null);
 
-    saveLocalCustomFonts(
-      loadedCustoms.map((f) => fontOptionToDbRecord(f))
-    );
+      saveLocalCustomFonts(
+        loadedCustoms.map((f) => fontOptionToDbRecord(f))
+      );
 
-    const activeBuiltinIds = new Set(
-      dbFonts
-        .filter((r) => r.source_type !== 'upload' && r.category !== 'custom' && r.is_active !== false)
-        .map((r) => r.id)
-    );
-    const filteredBuiltins =
-      activeBuiltinIds.size > 0
-        ? BUILTIN_FONTS.filter((b) => activeBuiltinIds.has(b.id) || !dbFonts.some((d) => d.id === b.id))
-        : BUILTIN_FONTS;
+      const activeBuiltinIds = new Set(
+        safeFonts
+          .filter((r) => r && r.source_type !== 'upload' && r.category !== 'custom' && r.is_active !== false)
+          .map((r) => r.id)
+      );
+      const filteredBuiltins =
+        activeBuiltinIds.size > 0
+          ? BUILTIN_FONTS.filter((b) => activeBuiltinIds.has(b.id) || !safeFonts.some((d) => d && d.id === b.id))
+          : BUILTIN_FONTS;
 
-    const mergedById = new Map<string, FontOption>();
-    for (const custom of loadedCustoms) {
-      mergedById.set(custom.id, custom);
-    }
-    for (const builtin of filteredBuiltins) {
-      if (!mergedById.has(builtin.id)) {
-        mergedById.set(builtin.id, builtin);
+      const mergedById = new Map<string, FontOption>();
+      for (const custom of loadedCustoms) {
+        mergedById.set(custom.id, custom);
       }
-    }
+      for (const builtin of filteredBuiltins) {
+        if (!mergedById.has(builtin.id)) {
+          mergedById.set(builtin.id, builtin);
+        }
+      }
 
-    setFonts(Array.from(mergedById.values()));
-    setFontsVersion((v) => v + 1);
+      setFonts(Array.from(mergedById.values()));
+      setFontsVersion((v) => v + 1);
+    } catch {
+      // Keep existing local fonts if remote font reconciliation fails
+    }
+  }, []);
+
+  const handleUnauthorizedSession = useCallback((message?: string) => {
+    clearAuthToken();
+    setCurrentUser(null);
+    setGuestLocalMode(true);
+    setSyncStatus('offline');
+    setSyncError(
+      message || 'Sessão expirada. Entre novamente para sincronizar na nuvem.'
+    );
   }, []);
 
   const performAivenSync = useCallback(
-    async (isInitialBoot: boolean) => {
+    async (preferCloudWhenEmptyLocal: boolean) => {
+      if (isForceOfflineMode() || !getAuthToken()) {
+        setSyncStatus('offline');
+        setSyncError(
+          isForceOfflineMode()
+            ? 'Modo local ativado.'
+            : 'Entre com sua conta para sincronizar entre dispositivos.'
+        );
+        return;
+      }
       if (syncInFlightRef.current) return;
       syncInFlightRef.current = true;
       setSyncStatus('syncing');
@@ -470,27 +519,51 @@ export default function App() {
         // Handle pending deletions for presets and fonts first
         const deletedPresetIds = loadDeletedPresetIds();
         for (const pId of deletedPresetIds) {
-          await deletePreset(pId).catch(() => {});
+          await deletePreset(pId).catch((err) => {
+            if (err instanceof ApiUnauthorizedError) throw err;
+          });
         }
         saveDeletedPresetIds([]);
 
         const deletedFontIds = loadDeletedFontIds();
         for (const fId of deletedFontIds) {
-          await deleteFont(fId).catch(() => {});
+          await deleteFont(fId).catch((err) => {
+            if (err instanceof ApiUnauthorizedError) throw err;
+          });
         }
         saveDeletedFontIds([]);
 
         const deletedRevisionIds = loadDeletedRevisionIds();
 
-        // Fetch authoritative state from Aiven PostgreSQL
+        // Fetch authoritative state from Aiven PostgreSQL with per-endpoint safe fallbacks
+        let fetchFailedError: unknown = null;
         const [remotePresets, remoteFonts, remoteSigns, remoteExports, remoteRevisions] =
           await Promise.all([
-            fetchPresets(),
-            fetchFonts(),
-            fetchSigns(),
-            fetchExports(),
-            fetchRevisions(),
+            fetchPresets().catch((err) => {
+              fetchFailedError = fetchFailedError ?? err;
+              return loadLocalCustomPresets();
+            }),
+            fetchFonts().catch((err) => {
+              fetchFailedError = fetchFailedError ?? err;
+              return loadLocalCustomFonts();
+            }),
+            fetchSigns().catch((err) => {
+              fetchFailedError = fetchFailedError ?? err;
+              return [];
+            }),
+            fetchExports().catch((err) => {
+              fetchFailedError = fetchFailedError ?? err;
+              return loadLocalExportHistory();
+            }),
+            fetchRevisions().catch((err) => {
+              fetchFailedError = fetchFailedError ?? err;
+              return loadLocalRevisions();
+            }),
           ]);
+
+        if (fetchFailedError) {
+          throw fetchFailedError;
+        }
 
         // Reconcile Presets (DB presets + local custom presets)
         const remotePresetIds = new Set(remotePresets.map((p) => p.id));
@@ -532,8 +605,12 @@ export default function App() {
         let signsToPush: BatchSignItem[] = [];
         let mergedSigns: BatchSignItem[] = [];
 
-        if (isInitialBoot && !hadSavedBatchOnBoot && remoteItems.length > 0) {
-          // Fresh device/browser with no localStorage workspace yet -> load directly from Aiven
+        if (
+          preferCloudWhenEmptyLocal &&
+          !hasLocalWorkspaceRef.current &&
+          remoteItems.length > 0
+        ) {
+          // Fresh device/browser or post-logout login -> load directly from user's Aiven workspace
           mergedSigns = remoteItems.filter((it) => !deletedSignIds.includes(it.id));
         } else {
           const allIds = new Set([...remoteMap.keys(), ...localMap.keys()]);
@@ -592,12 +669,15 @@ export default function App() {
             revisions: unsyncedRevisions,
             deletedRevisionIds,
           });
-          finalPresets = syncRes.presets;
-          finalFonts = syncRes.fonts;
-          finalExports = syncRes.exports;
-          finalRevisions = syncRes.revisions ?? remoteRevisions;
-          syncedTimestamp = syncRes.syncedAt;
-          if (syncRes.signs.length > 0) {
+          finalPresets = Array.isArray(syncRes.presets) ? syncRes.presets : remotePresets;
+          finalFonts = Array.isArray(syncRes.fonts) ? syncRes.fonts : remoteFonts;
+          finalExports = Array.isArray(syncRes.exports) ? syncRes.exports : remoteExports;
+          finalRevisions =
+            Array.isArray(syncRes.revisions) && syncRes.revisions.length > 0
+              ? syncRes.revisions
+              : remoteRevisions;
+          syncedTimestamp = syncRes.syncedAt || syncedTimestamp;
+          if (Array.isArray(syncRes.signs) && syncRes.signs.length > 0) {
             finalSigns = syncRes.signs.map(dbSignToBatchItem);
           }
           saveDeletedSignIds([]);
@@ -610,28 +690,37 @@ export default function App() {
         const mergedPresetList = mergeDbPresetsWithLocal(SIGN_PRESETS, finalPresets);
         setPresets(mergedPresetList);
         saveLocalCustomPresets(
-          finalPresets.filter((p) => !p.is_builtin)
+          finalPresets.filter((p) => p && !p.is_builtin)
         );
 
         await applyRemoteFonts(finalFonts);
 
-        skipNextLocalPersistSyncRef.current = true;
-        setBatchItems(finalSigns);
-        if (!finalSigns.some((s) => s.id === activeBatchIdRef.current) && finalSigns[0]) {
-          setActiveBatchId(finalSigns[0].id);
+        if (finalSigns.length > 0) {
+          skipNextLocalPersistSyncRef.current = true;
+          setBatchItems(finalSigns);
+          if (!finalSigns.some((s) => s.id === activeBatchIdRef.current) && finalSigns[0]) {
+            setActiveBatchId(finalSigns[0].id);
+          }
         }
 
-        setExportHistory(finalExports);
-        saveLocalExportHistory(finalExports);
+        const safeExports = Array.isArray(finalExports) ? finalExports : [];
+        setExportHistory(safeExports);
+        saveLocalExportHistory(safeExports);
 
-        setRevisions(finalRevisions);
-        saveLocalRevisions(finalRevisions);
+        const safeRevs = Array.isArray(finalRevisions)
+          ? finalRevisions.filter((r) => Boolean(r && r.id && r.sign_id))
+          : [];
+        setRevisions(safeRevs);
+        saveLocalRevisions(safeRevs);
 
+        hasLocalWorkspaceRef.current = true;
         setSyncStatus('synced');
         setLastSyncedAt(syncedTimestamp);
         setSyncError(null);
       } catch (err) {
-        if (err instanceof ApiOfflineError) {
+        if (err instanceof ApiUnauthorizedError) {
+          handleUnauthorizedSession(err.message);
+        } else if (err instanceof ApiOfflineError) {
           setSyncStatus('offline');
           setSyncError(err.message);
         } else {
@@ -642,7 +731,7 @@ export default function App() {
         syncInFlightRef.current = false;
       }
     },
-    [applyRemoteFonts, hadSavedBatchOnBoot]
+    [applyRemoteFonts, handleUnauthorizedSession]
   );
 
   // Preload built-in Google Fonts + any locally cached custom fonts on boot
@@ -651,34 +740,36 @@ export default function App() {
     const cachedCustomFonts = loadLocalCustomFonts();
 
     Promise.all([
-      ...BUILTIN_FONTS.map((f) => ensureCanvasFontLoaded(f.family, '400', false, 48)),
-      ...cachedCustomFonts.map((rec) => loadCustomFontFromRecord(rec)),
-    ]).then((results) => {
-      if (!active) return;
-      const loadedCustomOpts = results
-        .slice(BUILTIN_FONTS.length)
-        .filter((f): f is FontOption => f !== null);
-      if (loadedCustomOpts.length > 0) {
-        setFonts((prev) => {
-          const existingIds = new Set(prev.map((p) => p.id));
-          const additions = loadedCustomOpts.filter((c) => !existingIds.has(c.id));
-          return additions.length > 0 ? [...additions, ...prev] : prev;
-        });
-      }
-      setFontsVersion((v) => v + 1);
-    });
+      ...BUILTIN_FONTS.map((f) => ensureCanvasFontLoaded(f.family, '400', false, 48).catch(() => {})),
+      ...cachedCustomFonts.map((rec) => loadCustomFontFromRecord(rec).catch(() => null)),
+    ])
+      .then((results) => {
+        if (!active) return;
+        const loadedCustomOpts = results
+          .slice(BUILTIN_FONTS.length)
+          .filter((f): f is FontOption => f !== null);
+        if (loadedCustomOpts.length > 0) {
+          setFonts((prev) => {
+            const existingIds = new Set(prev.map((p) => p.id));
+            const additions = loadedCustomOpts.filter((c) => !existingIds.has(c.id));
+            return additions.length > 0 ? [...additions, ...prev] : prev;
+          });
+        }
+        setFontsVersion((v) => v + 1);
+      })
+      .catch(() => {});
 
     return () => {
       active = false;
     };
   }, []);
 
-  // Initial sync with Aiven PostgreSQL on mount + online reconnect listeners
+  // Online reconnect listener when user is authenticated
   useEffect(() => {
-    void performAivenSync(true);
-
     const handleOnline = () => {
-      void performAivenSync(false);
+      if (!isForceOfflineMode() && getAuthToken()) {
+        void performAivenSync(false);
+      }
     };
     window.addEventListener('online', handleOnline);
     return () => {
@@ -686,13 +777,13 @@ export default function App() {
     };
   }, [performAivenSync]);
 
-  // Retry connection periodically when in offline mode so changes auto-sync on reconnect
+  // Retry connection periodically when authenticated and temporarily offline
   useEffect(() => {
-    if (syncStatus !== 'offline') return;
+    if (!currentUser || syncStatus !== 'offline' || isForceOfflineMode()) return;
     const interval = window.setInterval(async () => {
       try {
         const health = await fetchHealth();
-        if (health.connected) {
+        if (health.connected && getAuthToken()) {
           void performAivenSync(false);
         }
       } catch {
@@ -700,10 +791,11 @@ export default function App() {
       }
     }, 25000);
     return () => window.clearInterval(interval);
-  }, [syncStatus, performAivenSync]);
+  }, [currentUser, syncStatus, performAivenSync]);
 
   // Automatic localStorage persistence of batch workspace and active sign state
   useEffect(() => {
+    if ((!currentUser && !guestLocalMode) || showAuthOverlay) return;
     const timer = window.setTimeout(() => {
       saveAutosavedState(state);
       saveBatchWorkspace({
@@ -713,7 +805,7 @@ export default function App() {
       });
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [batchItems, activeItem.id, zipFileName, state]);
+  }, [currentUser, guestLocalMode, showAuthOverlay, batchItems, activeItem.id, zipFileName, state]);
 
   // Debounced auto-save of modified signs to Aiven PostgreSQL
   useEffect(() => {
@@ -721,10 +813,11 @@ export default function App() {
       skipNextLocalPersistSyncRef.current = false;
       return;
     }
+    if (!currentUser || !getAuthToken() || isForceOfflineMode()) return;
     if (dirtySignIdsRef.current.size === 0) return;
 
     const timer = window.setTimeout(async () => {
-      if (syncInFlightRef.current) return;
+      if (syncInFlightRef.current || !getAuthToken()) return;
       const idsToPush = Array.from(dirtySignIdsRef.current);
       if (idsToPush.length === 0) return;
 
@@ -741,7 +834,9 @@ export default function App() {
         setLastSyncedAt(new Date().toISOString());
         setSyncError(null);
       } catch (err) {
-        if (err instanceof ApiOfflineError) {
+        if (err instanceof ApiUnauthorizedError) {
+          handleUnauthorizedSession(err.message);
+        } else if (err instanceof ApiOfflineError) {
           setSyncStatus('offline');
           setSyncError(err.message);
         } else {
@@ -752,7 +847,7 @@ export default function App() {
     }, 1100);
 
     return () => window.clearTimeout(timer);
-  }, [batchItems]);
+  }, [batchItems, currentUser, handleUnauthorizedSession]);
 
   useEffect(() => {
     const url = state.background.imageUrl;
@@ -787,16 +882,26 @@ export default function App() {
       return next;
     });
 
+    if (!getAuthToken() || isForceOfflineMode()) {
+      enqueuePendingExport(record);
+      setSyncStatus('offline');
+      return;
+    }
+
     try {
       const saved = await createExportRecord(record);
-      setExportHistory((prev) => {
-        const next = [saved, ...prev.slice(1)].slice(0, 50);
-        saveLocalExportHistory(next);
-        return next;
-      });
+      if (saved && saved.output_filename) {
+        setExportHistory((prev) => {
+          const next = [saved, ...prev.slice(1)].slice(0, 50);
+          saveLocalExportHistory(next);
+          return next;
+        });
+      }
     } catch (err) {
       enqueuePendingExport(record);
-      if (err instanceof ApiOfflineError) {
+      if (err instanceof ApiUnauthorizedError) {
+        handleUnauthorizedSession(err.message);
+      } else if (err instanceof ApiOfflineError) {
         setSyncStatus('offline');
       }
     }
@@ -943,13 +1048,20 @@ export default function App() {
     );
     setState((prev) => ({ ...prev, presetId: id }));
 
+    if (!getAuthToken() || isForceOfflineMode()) {
+      setSyncStatus('offline');
+      return;
+    }
+
     try {
       setSyncStatus('syncing');
       await upsertPreset(dbRecord);
       setSyncStatus('synced');
       setLastSyncedAt(new Date().toISOString());
     } catch (err) {
-      if (err instanceof ApiOfflineError) {
+      if (err instanceof ApiUnauthorizedError) {
+        handleUnauthorizedSession(err.message);
+      } else if (err instanceof ApiOfflineError) {
         setSyncStatus('offline');
       } else {
         setSyncStatus('error');
@@ -964,11 +1076,19 @@ export default function App() {
       nextPresets.filter((p) => !p.isBuiltin).map((p) => presetToDbRecord(p))
     );
 
+    if (!getAuthToken() || isForceOfflineMode()) {
+      saveDeletedPresetIds([...loadDeletedPresetIds(), presetId]);
+      setSyncStatus('offline');
+      return;
+    }
+
     try {
       await deletePreset(presetId);
     } catch (err) {
       saveDeletedPresetIds([...loadDeletedPresetIds(), presetId]);
-      if (err instanceof ApiOfflineError) {
+      if (err instanceof ApiUnauthorizedError) {
+        handleUnauthorizedSession(err.message);
+      } else if (err instanceof ApiOfflineError) {
         setSyncStatus('offline');
       }
     }
@@ -1276,10 +1396,19 @@ export default function App() {
       .concat(savedFonts.filter((sf) => !fontsRef.current.some((ef) => ef.id === sf.id)));
     saveLocalCustomFonts(allCustom.map(fontOptionToDbRecord));
 
+    if (!getAuthToken() || isForceOfflineMode()) {
+      setSyncStatus('offline');
+      return;
+    }
+
     for (const font of savedFonts) {
       try {
         await upsertFont(fontOptionToDbRecord(font));
       } catch (err) {
+        if (err instanceof ApiUnauthorizedError) {
+          handleUnauthorizedSession(err.message);
+          break;
+        }
         if (err instanceof ApiOfflineError) {
           setSyncStatus('offline');
         }
@@ -1539,11 +1668,19 @@ export default function App() {
     );
     setFontsVersion((v) => v + 1);
 
+    if (!getAuthToken() || isForceOfflineMode()) {
+      saveDeletedFontIds([...loadDeletedFontIds(), font.id]);
+      setSyncStatus('offline');
+      return;
+    }
+
     try {
       await deleteFont(font.id);
     } catch (err) {
       saveDeletedFontIds([...loadDeletedFontIds(), font.id]);
-      if (err instanceof ApiOfflineError) {
+      if (err instanceof ApiUnauthorizedError) {
+        handleUnauthorizedSession(err.message);
+      } else if (err instanceof ApiOfflineError) {
         setSyncStatus('offline');
       }
     }
@@ -1691,11 +1828,19 @@ export default function App() {
       return filtered;
     });
 
+    if (!getAuthToken() || isForceOfflineMode()) {
+      addDeletedSignId(id);
+      setSyncStatus('offline');
+      return;
+    }
+
     try {
       await deleteSign(id);
     } catch (err) {
       addDeletedSignId(id);
-      if (err instanceof ApiOfflineError) {
+      if (err instanceof ApiUnauthorizedError) {
+        handleUnauthorizedSession(err.message);
+      } else if (err instanceof ApiOfflineError) {
         setSyncStatus('offline');
       }
     }
@@ -1968,18 +2113,27 @@ export default function App() {
       return next;
     });
 
+    if (!getAuthToken() || isForceOfflineMode()) {
+      setSyncStatus('offline');
+      return;
+    }
+
     try {
       setSyncStatus('syncing');
       const saved = await createRevision(rev);
-      setRevisions((prev) => {
-        const next = prev.map((item) => (item.id === rev.id ? saved : item));
-        saveLocalRevisions(next);
-        return next;
-      });
+      if (saved && saved.id) {
+        setRevisions((prev) => {
+          const next = prev.map((item) => (item.id === rev.id ? saved : item));
+          saveLocalRevisions(next);
+          return next;
+        });
+      }
       setSyncStatus('synced');
       setLastSyncedAt(new Date().toISOString());
     } catch (err) {
-      if (err instanceof ApiOfflineError) {
+      if (err instanceof ApiUnauthorizedError) {
+        handleUnauthorizedSession(err.message);
+      } else if (err instanceof ApiOfflineError) {
         setSyncStatus('offline');
       } else {
         setSyncStatus('error');
@@ -1988,7 +2142,7 @@ export default function App() {
   };
 
   const handleRestoreRevision = (revision: SignRevisionRecord) => {
-    const restored = sanitizeSignState(revision.state_json);
+    const restored = sanitizeSignState(revision?.state_json);
     setState(() => restored, { discrete: true });
   };
 
@@ -1999,15 +2153,95 @@ export default function App() {
       return next;
     });
 
+    if (!getAuthToken() || isForceOfflineMode()) {
+      saveDeletedRevisionIds([...loadDeletedRevisionIds(), revisionId]);
+      setSyncStatus('offline');
+      return;
+    }
+
     try {
       await deleteRevision(revisionId);
     } catch (err) {
       saveDeletedRevisionIds([...loadDeletedRevisionIds(), revisionId]);
-      if (err instanceof ApiOfflineError) {
+      if (err instanceof ApiUnauthorizedError) {
+        handleUnauthorizedSession(err.message);
+      } else if (err instanceof ApiOfflineError) {
         setSyncStatus('offline');
       }
     }
   };
+
+  const handleAuthenticated = (auth: AuthResponse) => {
+    const wasGuestLocal = guestLocalMode;
+    setAuthToken(auth.token);
+    setForceOfflineMode(false);
+    setCurrentUser(auth.user);
+    setGuestLocalMode(false);
+    setShowAuthOverlay(false);
+    setAuthNotice(null);
+    if (wasGuestLocal) {
+      hasLocalWorkspaceRef.current = true;
+      void performAivenSync(false);
+    } else {
+      void performAivenSync(true);
+    }
+  };
+
+  const handleLogout = () => {
+    void logoutAccount().catch(() => {});
+    clearAuthToken();
+    setForceOfflineMode(false);
+
+    fontsRef.current
+      .filter((f) => f.isCustom)
+      .forEach((f) => removeCustomFont(f.family));
+
+    clearLocalUserWorkspaceCache();
+    hasLocalWorkspaceRef.current = false;
+    dirtySignIdsRef.current.clear();
+    historyBySignRef.current = {};
+
+    const freshState = createInitialState();
+    const freshItem: BatchSignItem = {
+      id: `sign-${Date.now()}`,
+      fileName: buildDefaultSignFilename(freshState),
+      hasCustomFileName: false,
+      state: freshState,
+      updatedAt: Date.now(),
+    };
+
+    skipNextLocalPersistSyncRef.current = true;
+    setBatchItems([freshItem]);
+    setActiveBatchId(freshItem.id);
+    setZipFileName('letreiros_proton_bus');
+    setPresets(SIGN_PRESETS);
+    setFonts(BUILTIN_FONTS);
+    setFontsVersion((v) => v + 1);
+    setRevisions([]);
+    setExportHistory([]);
+    setSelectedAreaId(null);
+    setLastSyncedAt(null);
+    setSyncError(null);
+    setSyncStatus('offline');
+    setCurrentUser(null);
+    setGuestLocalMode(false);
+    setShowAuthOverlay(false);
+    setAuthNotice(null);
+  };
+
+  if ((!currentUser && !guestLocalMode) || showAuthOverlay) {
+    return (
+      <AuthScreen
+        initialNotice={authNotice}
+        onAuthenticated={handleAuthenticated}
+        onContinueLocal={() => {
+          setGuestLocalMode(true);
+          setShowAuthOverlay(false);
+          setAuthNotice(null);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0B0F17] text-slate-100">
@@ -2017,7 +2251,17 @@ export default function App() {
         syncStatus={syncStatus}
         lastSyncedAt={lastSyncedAt}
         syncError={syncError}
-        onSyncNow={() => void performAivenSync(false)}
+        currentUser={currentUser}
+        onSyncNow={() => {
+          setForceOfflineMode(false);
+          void performAivenSync(false);
+        }}
+        onOpenLogin={() => {
+          setForceOfflineMode(false);
+          setAuthNotice(null);
+          setShowAuthOverlay(true);
+        }}
+        onLogout={handleLogout}
         onExportPng={() => void handleExportPng()}
         onExportZip={handleExportZip}
       />

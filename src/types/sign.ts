@@ -324,3 +324,17 @@ export interface SignRevisionRecord {
   state_json: SignState;
   created_at?: string;
 }
+
+export interface AuthUser {
+  id: string;
+  full_name: string;
+  email: string;
+  username: string;
+  created_at?: string;
+}
+
+export interface AuthResponse {
+  token: string;
+  user: AuthUser;
+}
+

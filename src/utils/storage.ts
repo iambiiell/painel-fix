@@ -457,12 +457,25 @@ export function applyExportProfileToState(
   return nextState;
 }
 
+function getSafeStorage(): Storage | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 function readJsonArray<T>(key: string): T[] {
   try {
-    const raw = window.localStorage.getItem(key);
+    const storage = getSafeStorage();
+    if (!storage) return [];
+    const raw = storage.getItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
+    return Array.isArray(parsed)
+      ? (parsed.filter((item) => item !== null && item !== undefined) as T[])
+      : [];
   } catch {
     return [];
   }
@@ -470,9 +483,11 @@ function readJsonArray<T>(key: string): T[] {
 
 function writeJsonArray<T>(key: string, items: T[]): void {
   try {
-    window.localStorage.setItem(key, JSON.stringify(items));
+    const storage = getSafeStorage();
+    if (!storage) return;
+    storage.setItem(key, JSON.stringify(Array.isArray(items) ? items : []));
   } catch {
-    // Ignore storage quota errors
+    // Ignore storage quota or security errors
   }
 }
 
@@ -580,41 +595,54 @@ export function signItemToDbPayload(item: BatchSignItem): DbSignRecord {
 }
 
 export function dbSignToBatchItem(row: DbSignRecord): BatchSignItem {
-  const rawState = row.state_json ?? {};
+  let rawState: DbSignRecord['state_json'] = {};
+  try {
+    if (typeof row?.state_json === 'string') {
+      const parsed = JSON.parse(row.state_json);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        rawState = parsed;
+      }
+    } else if (row?.state_json && typeof row.state_json === 'object' && !Array.isArray(row.state_json)) {
+      rawState = row.state_json;
+    }
+  } catch {
+    rawState = {};
+  }
+
   const sanitized = sanitizeSignState({
     ...rawState,
-    mode: row.sign_mode === 'petropolis' ? 'petropolis' : rawState.mode ?? 'led',
-    presetId: row.preset_id ?? rawState.presetId,
-    width: row.canvas_width || rawState.width,
-    height: row.canvas_height || rawState.height,
-    exportBackground: row.transparent_bg ? 'transparent' : rawState.exportBackground ?? 'black',
+    mode: row?.sign_mode === 'petropolis' ? 'petropolis' : rawState.mode ?? 'led',
+    presetId: row?.preset_id ?? rawState.presetId,
+    width: row?.canvas_width || rawState.width,
+    height: row?.canvas_height || rawState.height,
+    exportBackground: row?.transparent_bg ? 'transparent' : rawState.exportBackground ?? 'black',
   });
 
-  if (row.line_number && !rawState.layers?.lineNumber?.text) {
+  if (row?.line_number && !rawState.layers?.lineNumber?.text) {
     sanitized.layers.lineNumber.text = row.line_number;
   }
-  if (row.primary_destination && !rawState.layers?.mainText?.text) {
+  if (row?.primary_destination && !rawState.layers?.mainText?.text) {
     sanitized.layers.mainText.text = row.primary_destination;
   }
-  if (row.secondary_route && !rawState.layers?.subText?.text) {
+  if (row?.secondary_route && !rawState.layers?.subText?.text) {
     sanitized.layers.subText.text = row.secondary_route;
   }
-  if (row.auxiliary_text && !rawState.layers?.auxText?.text) {
+  if (row?.auxiliary_text && !rawState.layers?.auxText?.text) {
     sanitized.layers.auxText.text = row.auxiliary_text;
   }
 
   const parsedUpdated =
     typeof rawState.updatedAt === 'number'
       ? rawState.updatedAt
-      : row.updated_at
+      : row?.updated_at
         ? Date.parse(row.updated_at) || Date.now()
         : Date.now();
 
   return {
-    id: row.id,
+    id: row?.id || `sign-${Date.now()}`,
     fileName:
       (typeof rawState.fileName === 'string' && rawState.fileName.trim()) ||
-      row.title ||
+      row?.title ||
       buildDefaultSignFilename(sanitized),
     hasCustomFileName:
       rawState.hasCustomFileName !== undefined ? Boolean(rawState.hasCustomFileName) : true,
@@ -638,14 +666,29 @@ export function fontOptionToDbRecord(font: FontOption): DbFontRecord {
 }
 
 export function loadLocalRevisions(): SignRevisionRecord[] {
-  return readJsonArray<SignRevisionRecord>(REVISIONS_STORAGE_KEY);
+  const raw = readJsonArray<SignRevisionRecord>(REVISIONS_STORAGE_KEY);
+  return raw
+    .filter(
+      (r): r is SignRevisionRecord =>
+        Boolean(r && typeof r === 'object' && typeof r.id === 'string' && typeof r.sign_id === 'string')
+    )
+    .map((r) => ({
+      ...r,
+      label: typeof r.label === 'string' && r.label.trim() ? r.label : 'Edição salva',
+      file_name: typeof r.file_name === 'string' ? r.file_name : '',
+      state_json: sanitizeSignState(r.state_json),
+    }));
 }
 
 export function saveLocalRevisions(records: SignRevisionRecord[]): void {
   try {
-    window.localStorage.setItem(REVISIONS_STORAGE_KEY, JSON.stringify(records));
+    const storage = getSafeStorage();
+    if (!storage) return;
+    storage.setItem(REVISIONS_STORAGE_KEY, JSON.stringify(records));
   } catch {
     try {
+      const storage = getSafeStorage();
+      if (!storage) return;
       const compacted = records.map((rec) => ({
         ...rec,
         state_json: rec.state_json
@@ -658,7 +701,7 @@ export function saveLocalRevisions(records: SignRevisionRecord[]): void {
             }
           : rec.state_json,
       }));
-      window.localStorage.setItem(REVISIONS_STORAGE_KEY, JSON.stringify(compacted));
+      storage.setItem(REVISIONS_STORAGE_KEY, JSON.stringify(compacted));
     } catch {
       // Ignore storage quota errors silently
     }
@@ -687,4 +730,31 @@ export function compactStateForRevision(state: SignState): SignState {
     },
   };
 }
+
+export function clearLocalUserWorkspaceCache(): void {
+  const storage = getSafeStorage();
+  if (!storage) return;
+  const keys = [
+    AUTOSAVE_STORAGE_KEY,
+    PROFILES_STORAGE_KEY,
+    BATCH_STORAGE_KEY,
+    CUSTOM_PRESETS_STORAGE_KEY,
+    CUSTOM_FONTS_STORAGE_KEY,
+    EXPORT_HISTORY_STORAGE_KEY,
+    PENDING_EXPORTS_STORAGE_KEY,
+    DELETED_SIGNS_STORAGE_KEY,
+    DELETED_PRESETS_STORAGE_KEY,
+    DELETED_FONTS_STORAGE_KEY,
+    REVISIONS_STORAGE_KEY,
+    DELETED_REVISIONS_STORAGE_KEY,
+  ];
+  for (const key of keys) {
+    try {
+      storage.removeItem(key);
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+}
+
 

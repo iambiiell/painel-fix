@@ -602,7 +602,24 @@ export function buildPresetFromDbRecord(record: DbPresetRecord): SignPreset {
     };
   }
 
-  const cfg = (record.config_json ?? {}) as Record<string, unknown>;
+  let cfg: Record<string, unknown> = {};
+  try {
+    if (typeof record.config_json === 'string') {
+      const parsed = JSON.parse(record.config_json);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        cfg = parsed as Record<string, unknown>;
+      }
+    } else if (
+      record.config_json &&
+      typeof record.config_json === 'object' &&
+      !Array.isArray(record.config_json)
+    ) {
+      cfg = record.config_json;
+    }
+  } catch {
+    cfg = {};
+  }
+
   const signMode =
     record.sign_mode === 'petropolis' || cfg.mode === 'petropolis'
       ? 'petropolis'
@@ -610,7 +627,7 @@ export function buildPresetFromDbRecord(record: DbPresetRecord): SignPreset {
 
   return {
     id: record.id,
-    name: record.name,
+    name: record.name || 'Preset',
     description: record.description || 'Preset personalizado salvo no PainelFix.',
     mode: signMode,
     isBuiltin: Boolean(record.is_builtin),
@@ -685,12 +702,16 @@ export function mergeDbPresetsWithLocal(
   dbRecords: DbPresetRecord[]
 ): SignPreset[] {
   const byId = new Map<string, SignPreset>();
-  for (const p of localPresets) {
-    byId.set(p.id, p);
+  if (Array.isArray(localPresets)) {
+    for (const p of localPresets) {
+      if (p && p.id) byId.set(p.id, p);
+    }
   }
-  for (const row of dbRecords) {
-    if (!row || row.is_active === false) continue;
-    byId.set(row.id, buildPresetFromDbRecord(row));
+  if (Array.isArray(dbRecords)) {
+    for (const row of dbRecords) {
+      if (!row || !row.id || row.is_active === false) continue;
+      byId.set(row.id, buildPresetFromDbRecord(row));
+    }
   }
   return Array.from(byId.values());
 }

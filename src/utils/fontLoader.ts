@@ -142,7 +142,13 @@ export async function loadCustomFontFromRecord(
         ? 'custom'
         : 'led';
 
-  if (isCustomUpload && record.storage_url && isSafeFontStorageUrl(record.storage_url)) {
+  if (
+    isCustomUpload &&
+    record.storage_url &&
+    isSafeFontStorageUrl(record.storage_url) &&
+    typeof document !== 'undefined' &&
+    document.fonts
+  ) {
     const alreadyLoaded = Array.from(document.fonts).some(
       (face) =>
         face.family === record.font_family ||
@@ -187,6 +193,7 @@ export async function ensureCanvasFontLoaded(
   italic: boolean,
   fontSize = 48
 ): Promise<void> {
+  if (typeof document === 'undefined' || !document.fonts) return;
   const spec = `${italic ? 'italic ' : ''}${fontWeight} ${Math.max(12, Math.round(fontSize))}px "${fontFamily}"`;
   try {
     await document.fonts.load(spec);
@@ -196,9 +203,14 @@ export async function ensureCanvasFontLoaded(
 }
 
 export function removeCustomFont(family: string): void {
-  for (const face of document.fonts) {
-    if (face.family === family || face.family === `"${family}"`) {
-      document.fonts.delete(face);
+  if (typeof document === 'undefined' || !document.fonts) return;
+  try {
+    for (const face of document.fonts) {
+      if (face.family === family || face.family === `"${family}"`) {
+        document.fonts.delete(face);
+      }
     }
+  } catch {
+    // Ignore delete failures
   }
 }

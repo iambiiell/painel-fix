@@ -168,9 +168,12 @@ export function CanvasPreview({
 
   const activeBatchItem = batchItems.find((b) => b.id === activeBatchId) ?? batchItems[0];
 
-  const currentSignRevisions = revisions.filter((r) => r.sign_id === activeBatchId);
+  const safeRevisions = Array.isArray(revisions)
+    ? revisions.filter((r) => Boolean(r && typeof r === 'object' && r.id && r.sign_id))
+    : [];
+  const currentSignRevisions = safeRevisions.filter((r) => r.sign_id === activeBatchId);
   const scopedRevisions =
-    revisionScope === 'current' ? currentSignRevisions : revisions;
+    revisionScope === 'current' ? currentSignRevisions : safeRevisions;
   const normalizedRevisionQuery = revisionSearch.trim().toLowerCase();
   const visibleRevisions = normalizedRevisionQuery
     ? scopedRevisions.filter((rev) => {
@@ -273,14 +276,18 @@ export function CanvasPreview({
 
     const drawFrame = (now: number) => {
       const elapsedSec = (now - scrollStartRef.current) / 1000;
-      renderSignToCanvas(canvas, state, {
-        forExport: false,
-        phaseIndex: state.animation.mode === 'phases' ? phaseIndex : 0,
-        scrollElapsedSec: elapsedSec,
-        bgImage,
-        selectedAreaId,
-        draftSelectionRect,
-      });
+      try {
+        renderSignToCanvas(canvas, state, {
+          forExport: false,
+          phaseIndex: state.animation.mode === 'phases' ? phaseIndex : 0,
+          scrollElapsedSec: elapsedSec,
+          bgImage,
+          selectedAreaId,
+          draftSelectionRect,
+        });
+      } catch {
+        // Ignore transient canvas render errors
+      }
 
       if (state.animation.mode === 'scroll' && state.animation.playing) {
         rafId = requestAnimationFrame(drawFrame);
@@ -305,14 +312,18 @@ export function CanvasPreview({
 
     const redraw = () => {
       if (active && canvasRef.current) {
-        renderSignToCanvas(canvasRef.current, state, {
-          forExport: false,
-          phaseIndex: state.animation.mode === 'phases' ? phaseIndex : 0,
-          scrollElapsedSec: 0,
-          bgImage,
-          selectedAreaId,
-          draftSelectionRect,
-        });
+        try {
+          renderSignToCanvas(canvasRef.current, state, {
+            forExport: false,
+            phaseIndex: state.animation.mode === 'phases' ? phaseIndex : 0,
+            scrollElapsedSec: 0,
+            bgImage,
+            selectedAreaId,
+            draftSelectionRect,
+          });
+        } catch {
+          // Ignore transient canvas render errors
+        }
       }
     };
 
@@ -372,12 +383,16 @@ export function CanvasPreview({
       }
     }
 
-    Promise.all([document.fonts.ready, ...layerFontLoads, ...areaFontLoads]).then(redraw);
-    document.fonts.addEventListener('loadingdone', redraw);
+    const fontSet = typeof document !== 'undefined' ? document.fonts : undefined;
+    const readyPromise = fontSet?.ready ?? Promise.resolve();
+    Promise.all([readyPromise, ...layerFontLoads, ...areaFontLoads])
+      .then(redraw)
+      .catch(() => {});
+    fontSet?.addEventListener?.('loadingdone', redraw);
 
     return () => {
       active = false;
-      document.fonts.removeEventListener('loadingdone', redraw);
+      fontSet?.removeEventListener?.('loadingdone', redraw);
     };
   }, [state, phaseIndex, bgImage, selectedAreaId, draftSelectionRect]);
 
@@ -977,7 +992,7 @@ export function CanvasPreview({
                             : 'text-slate-400 hover:text-slate-200'
                         }`}
                       >
-                        Todos ({revisions.length})
+                        Todos ({safeRevisions.length})
                       </button>
                     </div>
                   </div>
