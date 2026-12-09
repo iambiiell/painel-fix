@@ -1,0 +1,366 @@
+import { Pool } from 'pg';
+
+export interface PresetSeedRow {
+  id: string;
+  name: string;
+  description: string;
+  sign_mode: 'led' | 'petropolis';
+  is_builtin: boolean;
+  config_json: Record<string, unknown>;
+}
+
+export interface FontSeedRow {
+  id: string;
+  name: string;
+  font_family: string;
+  category: string;
+  source_type: string;
+  file_format: string;
+  storage_url: string | null;
+  is_active: boolean;
+}
+
+const DEFAULT_FONT_SEEDS: FontSeedRow[] = [
+  { id: 'mobitec-6x6', name: 'Mobitec 6x6 (LED Compacta)', font_family: 'Silkscreen', category: 'led', source_type: 'google', file_format: 'google', storage_url: null, is_active: true },
+  { id: 'mobitec-7x6', name: 'Mobitec 7x6 (LED Matricial)', font_family: 'VT323', category: 'led', source_type: 'google', file_format: 'google', storage_url: null, is_active: true },
+  { id: 'dotgothic', name: 'DotGothic16 (LED 16px)', font_family: 'DotGothic16', category: 'led', source_type: 'google', file_format: 'google', storage_url: null, is_active: true },
+  { id: 'anton', name: 'Anton (Condensada Pesada)', font_family: 'Anton', category: 'condensed', source_type: 'google', file_format: 'google', storage_url: null, is_active: true },
+  { id: 'bebas', name: 'Bebas Neue (Letreiro Alto)', font_family: 'Bebas Neue', category: 'condensed', source_type: 'google', file_format: 'google', storage_url: null, is_active: true },
+  { id: 'oswald', name: 'Oswald (Condensada Clássica)', font_family: 'Oswald', category: 'condensed', source_type: 'google', file_format: 'google', storage_url: null, is_active: true },
+  { id: 'barlow', name: 'Barlow Condensed (Moderna)', font_family: 'Barlow Condensed', category: 'condensed', source_type: 'google', file_format: 'google', storage_url: null, is_active: true },
+  { id: 'archivo', name: 'Archivo Black (Negrito Largo)', font_family: 'Archivo Black', category: 'bold', source_type: 'google', file_format: 'google', storage_url: null, is_active: true },
+  { id: 'impact', name: 'Impact (Sistema)', font_family: 'Impact', category: 'bold', source_type: 'system', file_format: 'system', storage_url: null, is_active: true },
+  { id: 'arial-black', name: 'Arial Black (Sistema)', font_family: 'Arial Black', category: 'bold', source_type: 'system', file_format: 'system', storage_url: null, is_active: true },
+];
+
+const DEFAULT_PRESET_SEEDS: PresetSeedRow[] = [
+  {
+    id: 'led-amber',
+    name: 'LED Âmbar Clássico',
+    description: 'Letreiro âmbar tradicional com número à esquerda e 2 linhas de destino.',
+    sign_mode: 'led',
+    is_builtin: true,
+    config_json: {
+      mode: 'led',
+      itineraryLines: 2,
+      exportBackground: 'black',
+      led: {
+        bgColor: '#000000',
+        dotMatrix: false,
+        dotPitch: 6,
+        dotGap: 0.28,
+        glowIntensity: 0,
+        showSplitArea: true,
+        splitRatio: 0.26,
+        showDividerLine: false,
+        dividerColor: '#262626',
+      },
+      colors: { lineNumber: '#FFB000', mainText: '#FFB000', subText: '#FFB000' },
+    },
+  },
+  {
+    id: 'led-white-mixed',
+    name: 'LED Branco + Linha Âmbar',
+    description: 'Padrão urbano moderno com número da linha âmbar e destino em LED branco de alta nitidez.',
+    sign_mode: 'led',
+    is_builtin: true,
+    config_json: {
+      mode: 'led',
+      itineraryLines: 2,
+      exportBackground: 'black',
+      led: {
+        bgColor: '#000000',
+        dotMatrix: false,
+        dotPitch: 6,
+        dotGap: 0.24,
+        glowIntensity: 0,
+        showSplitArea: true,
+        splitRatio: 0.25,
+        showDividerLine: true,
+        dividerColor: '#1E293B',
+      },
+      colors: { lineNumber: '#FFB000', mainText: '#FFFFFF', subText: '#E2E8F0' },
+    },
+  },
+  {
+    id: 'led-lateral',
+    name: 'Letreiro Lateral / Auxiliar',
+    description: 'Texto centralizado contínuo ideal para visores laterais (512×128 ou 1024×256).',
+    sign_mode: 'led',
+    is_builtin: true,
+    config_json: {
+      mode: 'led',
+      itineraryLines: 2,
+      exportBackground: 'black',
+      led: {
+        bgColor: '#000000',
+        dotMatrix: false,
+        dotPitch: 6,
+        dotGap: 0.26,
+        glowIntensity: 0,
+        showSplitArea: false,
+        splitRatio: 0.22,
+        showDividerLine: false,
+        dividerColor: '#262626',
+      },
+      colors: { lineNumber: '#FFB000', mainText: '#FFB000', subText: '#FFB000' },
+    },
+  },
+  {
+    id: 'petropolis-fixo',
+    name: 'Padrão Petrópolis (Fixo)',
+    description: 'Vista fixa em acrílico dividida com faixa azul da linha à esquerda e destino em duas faixas.',
+    sign_mode: 'petropolis',
+    is_builtin: true,
+    config_json: {
+      mode: 'petropolis',
+      itineraryLines: 2,
+      exportBackground: 'black',
+      petropolis: {
+        leftWidthRatio: 0.28,
+        topRowRatio: 0.62,
+        leftBgColor: '#0047AB',
+        rightTopBgColor: '#FFFFFF',
+        rightBottomBgColor: '#E2E8F0',
+        dividerColor: '#0F172A',
+        dividerWidth: 4,
+        outerBorderColor: '#0F172A',
+        outerBorderWidth: 6,
+        autoContrastLine: true,
+      },
+      colors: { lineNumber: '#FFFFFF', mainText: '#0F172A', subText: '#1E293B' },
+    },
+  },
+];
+
+let pool: Pool | null = null;
+let schemaInitialized = false;
+let schemaPromise: Promise<void> | null = null;
+let lastDbError: string | null = null;
+
+function buildSanitizedConnectionString(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    // Avoid pg v8 sslmode=require strict verification conflict when using custom SSL options
+    parsed.searchParams.delete('sslmode');
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+export function isDatabaseConfigured(): boolean {
+  const raw = process.env.DATABASE_URL?.trim();
+  return Boolean(raw && raw.length > 0);
+}
+
+export function getPool(): Pool | null {
+  const rawUrl = process.env.DATABASE_URL?.trim();
+  if (!rawUrl) {
+    return null;
+  }
+  if (!pool) {
+    const caCert = process.env.DATABASE_CA_CERT?.trim();
+    pool = new Pool({
+      connectionString: buildSanitizedConnectionString(rawUrl),
+      ssl: caCert
+        ? { ca: caCert, rejectUnauthorized: true }
+        : { rejectUnauthorized: false },
+      max: 10,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 6000,
+    });
+    pool.on('error', (err) => {
+      lastDbError = err.message;
+      schemaInitialized = false;
+    });
+  }
+  return pool;
+}
+
+export async function ensureDatabaseSchema(): Promise<boolean> {
+  const activePool = getPool();
+  if (!activePool) {
+    lastDbError = 'DATABASE_URL não configurada no servidor.';
+    return false;
+  }
+
+  if (schemaInitialized) {
+    return true;
+  }
+
+  if (!schemaPromise) {
+    schemaPromise = (async () => {
+      const client = await activePool.connect();
+      try {
+        await client.query(`
+          CREATE TABLE IF NOT EXISTS painelfix_presets (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            sign_mode TEXT NOT NULL DEFAULT 'led',
+            config_json JSONB NOT NULL,
+            is_builtin BOOLEAN NOT NULL DEFAULT FALSE,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+
+          CREATE TABLE IF NOT EXISTS painelfix_fonts (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            font_family TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'custom',
+            source_type TEXT NOT NULL DEFAULT 'upload',
+            file_format TEXT,
+            storage_url TEXT,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+
+          CREATE TABLE IF NOT EXISTS painelfix_signs (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            line_number TEXT NOT NULL DEFAULT '',
+            primary_destination TEXT NOT NULL DEFAULT '',
+            secondary_route TEXT NOT NULL DEFAULT '',
+            auxiliary_text TEXT NOT NULL DEFAULT '',
+            sign_mode TEXT NOT NULL DEFAULT 'led',
+            preset_id TEXT,
+            canvas_width INTEGER NOT NULL,
+            canvas_height INTEGER NOT NULL,
+            transparent_bg BOOLEAN NOT NULL DEFAULT FALSE,
+            state_json JSONB NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+
+          CREATE TABLE IF NOT EXISTS painelfix_exports (
+            id BIGSERIAL PRIMARY KEY,
+            sign_id TEXT,
+            output_filename TEXT NOT NULL,
+            width INTEGER NOT NULL,
+            height INTEGER NOT NULL,
+            file_size_bytes INTEGER NOT NULL DEFAULT 0,
+            metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+
+          CREATE TABLE IF NOT EXISTS painelfix_revisions (
+            id TEXT PRIMARY KEY,
+            sign_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            file_name TEXT NOT NULL DEFAULT '',
+            state_json JSONB NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+        `);
+
+        for (const preset of DEFAULT_PRESET_SEEDS) {
+          await client.query(
+            `
+              INSERT INTO painelfix_presets (id, name, description, sign_mode, config_json, is_builtin, is_active)
+              VALUES ($1, $2, $3, $4, $5::jsonb, $6, TRUE)
+              ON CONFLICT (id) DO NOTHING
+            `,
+            [
+              preset.id,
+              preset.name,
+              preset.description,
+              preset.sign_mode,
+              JSON.stringify(preset.config_json),
+              preset.is_builtin,
+            ]
+          );
+        }
+
+        for (const font of DEFAULT_FONT_SEEDS) {
+          await client.query(
+            `
+              INSERT INTO painelfix_fonts (id, name, font_family, category, source_type, file_format, storage_url, is_active)
+              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+              ON CONFLICT (id) DO NOTHING
+            `,
+            [
+              font.id,
+              font.name,
+              font.font_family,
+              font.category,
+              font.source_type,
+              font.file_format,
+              font.storage_url,
+              font.is_active,
+            ]
+          );
+        }
+
+        schemaInitialized = true;
+        lastDbError = null;
+      } finally {
+        client.release();
+      }
+    })().catch((err: unknown) => {
+      schemaInitialized = false;
+      lastDbError = err instanceof Error ? err.message : 'Falha ao conectar no Aiven PostgreSQL.';
+      throw err;
+    }).finally(() => {
+      schemaPromise = null;
+    });
+  }
+
+  try {
+    await schemaPromise;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function checkDatabaseHealth(): Promise<{
+  configured: boolean;
+  connected: boolean;
+  error: string | null;
+}> {
+  if (!isDatabaseConfigured()) {
+    return {
+      configured: false,
+      connected: false,
+      error: 'DATABASE_URL não configurada.',
+    };
+  }
+  const activePool = getPool();
+  if (!activePool) {
+    return {
+      configured: false,
+      connected: false,
+      error: 'Pool PostgreSQL indisponível.',
+    };
+  }
+  try {
+    const ready = await ensureDatabaseSchema();
+    if (!ready) {
+      return {
+        configured: true,
+        connected: false,
+        error: lastDbError ?? 'Falha ao inicializar esquema no banco.',
+      };
+    }
+    await activePool.query('SELECT 1');
+    lastDbError = null;
+    return {
+      configured: true,
+      connected: true,
+      error: null,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erro de conexão com Aiven PostgreSQL.';
+    lastDbError = msg;
+    schemaInitialized = false;
+    return {
+      configured: true,
+      connected: false,
+      error: msg,
+    };
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Gerador de Letreiros - Proton Bus",
+  "description": "Criador e exportador de texturas de letreiros LED e acrílico fixo (incluindo Padrão Petrópolis) para mods do Proton Bus Simulator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
