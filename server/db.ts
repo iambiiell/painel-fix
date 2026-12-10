@@ -201,11 +201,33 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
             username TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
             is_admin BOOLEAN NOT NULL DEFAULT FALSE,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
             subscription_status TEXT NOT NULL DEFAULT 'active',
             subscription_expires_at TIMESTAMPTZ,
             activation_key_id TEXT,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+
+          CREATE TABLE IF NOT EXISTS painelfix_subscriptions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT,
+            email TEXT NOT NULL,
+            full_name TEXT NOT NULL DEFAULT '',
+            stripe_checkout_session_id TEXT NOT NULL UNIQUE,
+            stripe_payment_intent_id TEXT,
+            payment_method TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            access_expires_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+
+          CREATE TABLE IF NOT EXISTS painelfix_webhook_events (
+            event_id TEXT PRIMARY KEY,
+            event_type TEXT NOT NULL,
+            payload_json JSONB,
+            processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
 
           CREATE TABLE IF NOT EXISTS painelfix_activation_keys (
@@ -221,7 +243,8 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
             created_by TEXT,
             redeemed_by_user_id TEXT,
             redeemed_at TIMESTAMPTZ,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
 
           CREATE TABLE IF NOT EXISTS painelfix_sessions (
@@ -285,7 +308,8 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
             height INTEGER NOT NULL,
             file_size_bytes INTEGER NOT NULL DEFAULT 0,
             metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
 
           CREATE TABLE IF NOT EXISTS painelfix_revisions (
@@ -295,13 +319,35 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
             label TEXT NOT NULL,
             file_name TEXT NOT NULL DEFAULT '',
             state_json JSONB NOT NULL,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
 
           ALTER TABLE painelfix_users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE;
+          ALTER TABLE painelfix_users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
           ALTER TABLE painelfix_users ADD COLUMN IF NOT EXISTS subscription_status TEXT NOT NULL DEFAULT 'active';
           ALTER TABLE painelfix_users ADD COLUMN IF NOT EXISTS subscription_expires_at TIMESTAMPTZ;
           ALTER TABLE painelfix_users ADD COLUMN IF NOT EXISTS activation_key_id TEXT;
+          ALTER TABLE painelfix_users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+          ALTER TABLE painelfix_subscriptions ADD COLUMN IF NOT EXISTS user_id TEXT;
+          ALTER TABLE painelfix_subscriptions ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT '';
+          ALTER TABLE painelfix_subscriptions ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT '';
+          ALTER TABLE painelfix_subscriptions ADD COLUMN IF NOT EXISTS stripe_checkout_session_id TEXT;
+          ALTER TABLE painelfix_subscriptions ADD COLUMN IF NOT EXISTS stripe_payment_intent_id TEXT;
+          ALTER TABLE painelfix_subscriptions ADD COLUMN IF NOT EXISTS payment_method TEXT;
+          ALTER TABLE painelfix_subscriptions ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
+          ALTER TABLE painelfix_subscriptions ADD COLUMN IF NOT EXISTS access_expires_at TIMESTAMPTZ;
+          ALTER TABLE painelfix_subscriptions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+          ALTER TABLE painelfix_subscriptions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+          ALTER TABLE painelfix_webhook_events ADD COLUMN IF NOT EXISTS event_type TEXT NOT NULL DEFAULT '';
+          ALTER TABLE painelfix_webhook_events ADD COLUMN IF NOT EXISTS payload_json JSONB;
+          ALTER TABLE painelfix_webhook_events ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+          ALTER TABLE painelfix_activation_keys ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+          ALTER TABLE painelfix_exports ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+          ALTER TABLE painelfix_revisions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
           ALTER TABLE painelfix_presets ADD COLUMN IF NOT EXISTS user_id TEXT;
           ALTER TABLE painelfix_fonts ADD COLUMN IF NOT EXISTS user_id TEXT;
@@ -309,6 +355,9 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
           ALTER TABLE painelfix_exports ADD COLUMN IF NOT EXISTS user_id TEXT;
           ALTER TABLE painelfix_revisions ADD COLUMN IF NOT EXISTS user_id TEXT;
 
+          CREATE INDEX IF NOT EXISTS idx_painelfix_subscriptions_email_lower ON painelfix_subscriptions(LOWER(email));
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_painelfix_subscriptions_session ON painelfix_subscriptions(stripe_checkout_session_id);
+          CREATE INDEX IF NOT EXISTS idx_painelfix_subscriptions_status ON painelfix_subscriptions(status, access_expires_at);
           CREATE INDEX IF NOT EXISTS idx_painelfix_activation_keys_hash ON painelfix_activation_keys(key_hash);
           CREATE INDEX IF NOT EXISTS idx_painelfix_activation_keys_active ON painelfix_activation_keys(is_active, expires_at);
           CREATE INDEX IF NOT EXISTS idx_painelfix_presets_user ON painelfix_presets(user_id);
@@ -317,6 +366,17 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
           CREATE INDEX IF NOT EXISTS idx_painelfix_exports_user ON painelfix_exports(user_id);
           CREATE INDEX IF NOT EXISTS idx_painelfix_revisions_user ON painelfix_revisions(user_id);
           CREATE INDEX IF NOT EXISTS idx_painelfix_sessions_expires ON painelfix_sessions(expires_at);
+
+          DO $$
+          BEGIN
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_painelfix_users_email_lower
+              ON painelfix_users (LOWER(email));
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_painelfix_users_username_lower
+              ON painelfix_users (LOWER(username));
+          EXCEPTION WHEN unique_violation THEN
+            NULL;
+          END
+          $$;
         `);
 
         for (const preset of DEFAULT_PRESET_SEEDS) {

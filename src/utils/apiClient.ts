@@ -303,6 +303,95 @@ export async function bootstrapFirstActivationKey(): Promise<string> {
   return res.activationKey;
 }
 
+export interface BillingStatusResponse {
+  active: boolean;
+  paid: boolean;
+  status: 'active' | 'pending' | 'expired' | 'none' | string;
+  paymentMethod: string | null;
+  accessExpiresAt: string | null;
+  email: string | null;
+  fullName: string | null;
+  sessionId: string | null;
+  hasExistingAccount?: boolean;
+}
+
+export async function createStripeCheckout(payload: {
+  email: string;
+  fullName: string;
+  mode?: 'signup' | 'renew';
+}): Promise<{ url: string; sessionId: string }> {
+  const res = await requestJson<{ url?: unknown; sessionId?: unknown }>(
+    '/api/billing/create-checkout',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      skipOfflineGuard: true,
+    }
+  );
+  if (typeof res.url !== 'string' || !res.url.trim()) {
+    throw new Error('Não foi possível obter a URL de pagamento do Stripe.');
+  }
+  return {
+    url: res.url,
+    sessionId: typeof res.sessionId === 'string' ? res.sessionId : '',
+  };
+}
+
+export async function fetchBillingStatus(params: {
+  email?: string;
+  sessionId?: string;
+}): Promise<BillingStatusResponse> {
+  const qs = new URLSearchParams();
+  if (params.sessionId?.trim()) {
+    qs.set('session_id', params.sessionId.trim());
+  }
+  if (params.email?.trim()) {
+    qs.set('email', params.email.trim().toLowerCase());
+  }
+  const res = await requestJson<Partial<BillingStatusResponse>>(
+    `/api/billing/status?${qs.toString()}`,
+    {
+      skipOfflineGuard: true,
+    }
+  );
+  return {
+    active: Boolean(res.active),
+    paid: Boolean(res.paid),
+    status: typeof res.status === 'string' ? res.status : 'none',
+    paymentMethod:
+      typeof res.paymentMethod === 'string' ? res.paymentMethod : null,
+    accessExpiresAt:
+      typeof res.accessExpiresAt === 'string' ? res.accessExpiresAt : null,
+    email: typeof res.email === 'string' ? res.email : null,
+    fullName: typeof res.fullName === 'string' ? res.fullName : null,
+    sessionId: typeof res.sessionId === 'string' ? res.sessionId : null,
+    hasExistingAccount: Boolean(res.hasExistingAccount),
+  };
+}
+
+export async function completeStripeSignup(payload: {
+  fullName: string;
+  email: string;
+  username: string;
+  password: string;
+  sessionId?: string;
+}): Promise<AuthResponse> {
+  const res = await requestJson<Partial<AuthResponse>>(
+    '/api/auth/complete-signup',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      skipOfflineGuard: true,
+    }
+  );
+  if (typeof res.token !== 'string' || !isPlainRecord(res.user)) {
+    throw new Error('Resposta inválida ao concluir cadastro.');
+  }
+  const user = res.user as unknown as AuthUser;
+  setAuthToken(res.token);
+  return { token: res.token, user };
+}
+
 export async function registerAccount(payload: {
   full_name: string;
   email: string;
@@ -366,6 +455,55 @@ export async function fetchCurrentUser(): Promise<AuthUser> {
     throw new ApiUnauthorizedError('Sessão inválida.');
   }
   return res.user as unknown as AuthUser;
+}
+
+export async function fetchUserProfile(): Promise<AuthUser> {
+  const res = await requestJson<{ user?: unknown }>('/api/auth/profile', {
+    skipOfflineGuard: true,
+  });
+  if (!isPlainRecord(res.user)) {
+    throw new ApiUnauthorizedError('Sessão inválida.');
+  }
+  return res.user as unknown as AuthUser;
+}
+
+export async function updateUserProfile(payload: {
+  full_name: string;
+  email: string;
+  username: string;
+}): Promise<AuthUser> {
+  const res = await requestJson<{ user?: unknown }>('/api/auth/profile', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+    skipOfflineGuard: true,
+  });
+  if (!isPlainRecord(res.user)) {
+    throw new Error('Resposta inválida ao salvar cadastro.');
+  }
+  return res.user as unknown as AuthUser;
+}
+
+export async function renewAuthenticatedSubscription(
+  activation_key: string
+): Promise<{ user: AuthUser; planName?: string; durationDays?: number }> {
+  const res = await requestJson<{
+    user?: unknown;
+    planName?: unknown;
+    durationDays?: unknown;
+  }>('/api/auth/renew-session', {
+    method: 'POST',
+    body: JSON.stringify({ activation_key }),
+    skipOfflineGuard: true,
+  });
+  if (!isPlainRecord(res.user)) {
+    throw new Error('Resposta inválida ao renovar assinatura.');
+  }
+  return {
+    user: res.user as unknown as AuthUser,
+    planName: typeof res.planName === 'string' ? res.planName : undefined,
+    durationDays:
+      typeof res.durationDays === 'number' ? res.durationDays : undefined,
+  };
 }
 
 export async function logoutAccount(): Promise<void> {

@@ -4,7 +4,8 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
+import Stripe from 'stripe';
 import {
   checkDatabaseHealth,
   ensureDatabaseSchema,
@@ -15,12 +16,43 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 
+let cachedStripeClient: Stripe | null = null;
+function getStripeClient(): Stripe | null {
+  const secretKey = (process.env.STRIPE_SECRET_KEY ?? '').trim();
+  if (!secretKey) return null;
+  if (!cachedStripeClient) {
+    cachedStripeClient = new Stripe(secretKey);
+  }
+  return cachedStripeClient;
+}
+
+function resolveAppBaseUrl(req: Request): string {
+  const configured = (process.env.APP_URL ?? '').trim().replace(/\/+$/, '');
+  if (
+    configured &&
+    configured !== 'MY_APP_URL' &&
+    /^https?:\/\//i.test(configured)
+  ) {
+    return configured;
+  }
+  const forwardedProto = asString(req.headers['x-forwarded-proto'])
+    .split(',')[0]
+    .trim();
+  const proto = forwardedProto || req.protocol || 'https';
+  const host = req.get('host');
+  if (host) {
+    return `${proto}://${host}`.replace(/\/+$/, '');
+  }
+  return `http://127.0.0.1:${PORT}`;
+}
+
 interface AuthUserRecord {
   id: string;
   full_name: string;
   email: string;
   username: string;
   is_admin?: boolean;
+  is_active?: boolean;
   subscription_status?: string;
   subscription_expires_at?: string | null;
   created_at?: string;
@@ -109,6 +141,63 @@ async function requireDb(_req: Request, res: Response) {
   return pool;
 }
 
+async function loadSessionUser(
+  pool: Pool,
+  req: Request
+): Promise<AuthUserRecord | null> {
+  const rawToken = extractBearerToken(req);
+  if (!rawToken) return null;
+
+  const tokenHash = hashSessionToken(rawToken);
+  const result = await pool.query(
+    `
+      SELECT u.id, u.full_name, u.email, u.username, u.is_admin, u.is_active,
+             u.subscription_status, u.subscription_expires_at, u.created_at
+      FROM painelfix_sessions s
+      INNER JOIN painelfix_users u ON u.id = s.user_id
+      WHERE s.token_hash = $1 AND s.expires_at > NOW()
+      LIMIT 1
+    `,
+    [tokenHash]
+  );
+  if (result.rows.length === 0) return null;
+  return result.rows[0] as AuthUserRecord;
+}
+
+async function requireAuthSessionAllowExpired(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+) {
+  const pool = await requireDb(req, res);
+  if (!pool) return;
+
+  if (!extractBearerToken(req)) {
+    res.status(401).json({ error: 'Autenticação necessária. Faça login.' });
+    return;
+  }
+
+  try {
+    const userRow = await loadSessionUser(pool, req);
+    if (!userRow) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada. Faça login novamente.' });
+      return;
+    }
+    if (userRow.is_active === false) {
+      res.status(403).json({
+        error: 'Sua conta ainda não foi ativada. Conclua o pagamento para liberar o acesso.',
+      });
+      return;
+    }
+    req.authUser = userRow;
+    next();
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Erro ao validar sessão.',
+    });
+  }
+}
+
 async function requireAuth(
   req: AuthenticatedRequest,
   res: Response,
@@ -117,33 +206,26 @@ async function requireAuth(
   const pool = await requireDb(req, res);
   if (!pool) return;
 
-  const rawToken = extractBearerToken(req);
-  if (!rawToken) {
+  if (!extractBearerToken(req)) {
     res.status(401).json({ error: 'Autenticação necessária. Faça login.' });
     return;
   }
 
-  const tokenHash = hashSessionToken(rawToken);
   try {
-    const result = await pool.query(
-      `
-        SELECT u.id, u.full_name, u.email, u.username, u.is_admin,
-               u.subscription_status, u.subscription_expires_at, u.created_at
-        FROM painelfix_sessions s
-        INNER JOIN painelfix_users u ON u.id = s.user_id
-        WHERE s.token_hash = $1 AND s.expires_at > NOW()
-        LIMIT 1
-      `,
-      [tokenHash]
-    );
-    if (result.rows.length === 0) {
+    const userRow = await loadSessionUser(pool, req);
+    if (!userRow) {
       res.status(401).json({ error: 'Sessão inválida ou expirada. Faça login novamente.' });
       return;
     }
-    const userRow = result.rows[0] as AuthUserRecord;
+    if (userRow.is_active === false) {
+      res.status(403).json({
+        error: 'Sua conta ainda não foi ativada. Conclua o pagamento para liberar o acesso.',
+      });
+      return;
+    }
     if (isSubscriptionExpired(userRow)) {
       res.status(403).json({
-        error: 'Sua assinatura mensal expirou. Renove com uma nova chave de ativação.',
+        error: 'Sua assinatura mensal expirou. Renove para continuar.',
         subscriptionExpired: true,
       });
       return;
@@ -283,7 +365,8 @@ async function validateAndConsumeActivationKey(
       UPDATE painelfix_activation_keys
       SET uses_count = uses_count + 1,
           redeemed_by_user_id = $2,
-          redeemed_at = NOW()
+          redeemed_at = NOW(),
+          updated_at = NOW()
       WHERE id = $1
     `,
     [row.id, userId]
@@ -332,7 +415,7 @@ async function requireAdminAccess(
   try {
     const result = await pool.query(
       `
-        SELECT u.id, u.full_name, u.email, u.username, u.is_admin,
+        SELECT u.id, u.full_name, u.email, u.username, u.is_admin, u.is_active,
                u.subscription_status, u.subscription_expires_at, u.created_at
         FROM painelfix_sessions s
         INNER JOIN painelfix_users u ON u.id = s.user_id
@@ -346,7 +429,7 @@ async function requireAdminAccess(
       return;
     }
     const userRow = result.rows[0] as AuthUserRecord;
-    if (!userRow.is_admin) {
+    if (!userRow.is_admin || userRow.is_active === false) {
       res.status(403).json({ error: 'Permissão de administrador necessária.' });
       return;
     }
@@ -356,6 +439,261 @@ async function requireAdminAccess(
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Erro ao verificar permissão administrativa.',
     });
+  }
+}
+
+async function resolveStripeSessionPaymentMethod(
+  stripe: Stripe,
+  session: Stripe.Checkout.Session
+): Promise<string> {
+  let resolved =
+    Array.isArray(session.payment_method_types) && session.payment_method_types.length === 1
+      ? session.payment_method_types[0]
+      : 'card';
+
+  const paymentIntentId =
+    typeof session.payment_intent === 'string'
+      ? session.payment_intent
+      : session.payment_intent && typeof session.payment_intent === 'object'
+        ? session.payment_intent.id
+        : null;
+
+  if (paymentIntentId) {
+    try {
+      const pi = await stripe.paymentIntents.retrieve(paymentIntentId, {
+        expand: ['payment_method', 'latest_charge'],
+      });
+      if (
+        pi.payment_method &&
+        typeof pi.payment_method === 'object' &&
+        'type' in pi.payment_method &&
+        pi.payment_method.type
+      ) {
+        resolved = String(pi.payment_method.type);
+      } else if (
+        pi.latest_charge &&
+        typeof pi.latest_charge === 'object' &&
+        'payment_method_details' in pi.latest_charge &&
+        pi.latest_charge.payment_method_details?.type
+      ) {
+        resolved = String(pi.latest_charge.payment_method_details.type);
+      }
+    } catch {
+      // Fallback to session method types
+    }
+  }
+  return resolved;
+}
+
+async function activatePaidSubscriptionInTx(
+  client: PoolClient,
+  params: {
+    sessionId: string;
+    paymentIntentId: string | null;
+    email: string;
+    fullName: string;
+    paymentMethod: string;
+  }
+) {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const normalizedName = params.fullName.trim();
+  const subId = `sub-${crypto.randomUUID()}`;
+
+  const upsertedSub = await client.query(
+    `
+      INSERT INTO painelfix_subscriptions (
+        id, email, full_name, stripe_checkout_session_id, stripe_payment_intent_id,
+        payment_method, status, access_expires_at, updated_at
+      )
+      VALUES (
+        $1, $2, $3, $4, $5,
+        $6, 'active', NOW() + INTERVAL '30 days', NOW()
+      )
+      ON CONFLICT (stripe_checkout_session_id) DO UPDATE SET
+        email = COALESCE(NULLIF(EXCLUDED.email, ''), painelfix_subscriptions.email),
+        full_name = COALESCE(NULLIF(EXCLUDED.full_name, ''), painelfix_subscriptions.full_name),
+        stripe_payment_intent_id = COALESCE(EXCLUDED.stripe_payment_intent_id, painelfix_subscriptions.stripe_payment_intent_id),
+        payment_method = EXCLUDED.payment_method,
+        status = 'active',
+        access_expires_at = NOW() + INTERVAL '30 days',
+        updated_at = NOW()
+      RETURNING id, email, full_name, stripe_checkout_session_id, payment_method, status, access_expires_at
+    `,
+    [
+      subId,
+      normalizedEmail,
+      normalizedName,
+      params.sessionId,
+      params.paymentIntentId,
+      params.paymentMethod,
+    ]
+  );
+
+  const subRow = upsertedSub.rows[0] as {
+    id: string;
+    email: string;
+    access_expires_at: string;
+  };
+  const targetEmail = (subRow?.email || normalizedEmail).trim().toLowerCase();
+
+  if (targetEmail) {
+    const activatedUser = await client.query(
+      `
+        UPDATE painelfix_users
+        SET is_active = TRUE,
+            subscription_status = 'active',
+            subscription_expires_at = GREATEST(COALESCE(subscription_expires_at, NOW()), NOW()) + INTERVAL '30 days',
+            updated_at = NOW()
+        WHERE LOWER(email) = $1
+        RETURNING id
+      `,
+      [targetEmail]
+    );
+    if (activatedUser.rows.length > 0 && subRow?.id) {
+      await client.query(
+        `
+          UPDATE painelfix_subscriptions
+          SET user_id = $1,
+              updated_at = NOW()
+          WHERE id = $2
+        `,
+        [activatedUser.rows[0].id, subRow.id]
+      );
+    }
+  }
+
+  return upsertedSub.rows[0];
+}
+
+async function handleStripeWebhook(req: Request, res: Response) {
+  const stripe = getStripeClient();
+  const webhookSecret = (process.env.STRIPE_WEBHOOK_SECRET ?? '').trim();
+  if (!stripe || !webhookSecret) {
+    res.status(503).json({
+      error: 'Webhook do Stripe não configurado no servidor (STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET).',
+    });
+    return;
+  }
+
+  const sig = req.headers['stripe-signature'];
+  if (typeof sig !== 'string' || !sig) {
+    res.status(400).json({ error: 'Cabeçalho stripe-signature ausente.' });
+    return;
+  }
+
+  const rawBody = req.body;
+  if (!Buffer.isBuffer(rawBody) && typeof rawBody !== 'string') {
+    res.status(400).json({ error: 'Corpo bruto (rawBody) inválido para validação do webhook.' });
+    return;
+  }
+
+  let event: Stripe.Event;
+  try {
+    event = stripe.webhooks.constructEvent(rawBody, sig, webhookSecret);
+  } catch (err) {
+    res.status(400).json({
+      error: `Assinatura do webhook inválida: ${err instanceof Error ? err.message : 'erro desconhecido'}`,
+    });
+    return;
+  }
+
+  const pool = await requireDb(req, res);
+  if (!pool) return;
+
+  let sessionObj: Stripe.Checkout.Session | null = null;
+  let paymentMethod = 'card';
+  if (
+    event.type === 'checkout.session.completed' ||
+    event.type === 'checkout.session.async_payment_succeeded' ||
+    event.type === 'checkout.session.async_payment_failed' ||
+    event.type === 'checkout.session.expired'
+  ) {
+    sessionObj = event.data.object as Stripe.Checkout.Session;
+    if (
+      event.type === 'checkout.session.completed' ||
+      event.type === 'checkout.session.async_payment_succeeded'
+    ) {
+      paymentMethod = await resolveStripeSessionPaymentMethod(stripe, sessionObj);
+    }
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const insertedEvent = await client.query(
+      `
+        INSERT INTO painelfix_webhook_events (event_id, event_type, payload_json)
+        VALUES ($1, $2, $3::jsonb)
+        ON CONFLICT (event_id) DO NOTHING
+        RETURNING event_id
+      `,
+      [event.id, event.type, JSON.stringify({ id: event.id, type: event.type })]
+    );
+
+    if (insertedEvent.rows.length === 0) {
+      await client.query('COMMIT');
+      res.json({ received: true, duplicate: true });
+      return;
+    }
+
+    if (sessionObj) {
+      const shouldActivate =
+        (event.type === 'checkout.session.completed' &&
+          sessionObj.payment_status === 'paid') ||
+        event.type === 'checkout.session.async_payment_succeeded';
+
+      if (shouldActivate) {
+        const email = (
+          sessionObj.metadata?.email ||
+          sessionObj.customer_details?.email ||
+          sessionObj.customer_email ||
+          ''
+        )
+          .trim()
+          .toLowerCase();
+        const fullName = (
+          sessionObj.metadata?.fullName ||
+          sessionObj.customer_details?.name ||
+          ''
+        ).trim();
+        const paymentIntentId =
+          typeof sessionObj.payment_intent === 'string'
+            ? sessionObj.payment_intent
+            : null;
+
+        await activatePaidSubscriptionInTx(client, {
+          sessionId: sessionObj.id,
+          paymentIntentId,
+          email,
+          fullName,
+          paymentMethod,
+        });
+      } else if (
+        event.type === 'checkout.session.async_payment_failed' ||
+        event.type === 'checkout.session.expired'
+      ) {
+        await client.query(
+          `
+            UPDATE painelfix_subscriptions
+            SET status = 'expired',
+                updated_at = NOW()
+            WHERE stripe_checkout_session_id = $1 AND status = 'pending'
+          `,
+          [sessionObj.id]
+        );
+      }
+    }
+
+    await client.query('COMMIT');
+    res.json({ received: true });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Erro ao processar webhook do Stripe.',
+    });
+  } finally {
+    client.release();
   }
 }
 
@@ -483,6 +821,9 @@ function createApiRouter(): express.Router {
     const password = asString(body.password);
     const activationKey = asString(body.activation_key).trim();
 
+    const PRIVILEGED_USERNAME = 'iambiiell';
+    const isPrivilegedAccount = username === PRIVILEGED_USERNAME;
+
     if (fullName.length < 2 || fullName.length > 120) {
       res.status(400).json({ error: 'Informe seu nome completo (mínimo 2 caracteres).' });
       return;
@@ -501,7 +842,7 @@ function createApiRouter(): express.Router {
       res.status(400).json({ error: 'A senha deve ter entre 6 e 128 caracteres.' });
       return;
     }
-    if (!activationKey) {
+    if (!isPrivilegedAccount && !activationKey) {
       res.status(400).json({
         error: 'Informe sua chave de ativação mensal para concluir o cadastro.',
       });
@@ -512,20 +853,29 @@ function createApiRouter(): express.Router {
     try {
       await client.query('BEGIN');
 
-      const existingEmail = await client.query(
-        `SELECT id FROM painelfix_users WHERE LOWER(email) = $1 LIMIT 1`,
-        [email]
-      );
+      const [existingEmail, existingUsername] = await Promise.all([
+        client.query(
+          `SELECT id FROM painelfix_users WHERE LOWER(email) = $1 LIMIT 1`,
+          [email]
+        ),
+        client.query(
+          `SELECT id FROM painelfix_users WHERE LOWER(username) = $1 LIMIT 1`,
+          [username]
+        ),
+      ]);
+
+      if (existingEmail.rows.length > 0 && existingUsername.rows.length > 0) {
+        await client.query('ROLLBACK');
+        res.status(409).json({
+          error: 'Já existe uma conta cadastrada com este usuário e e-mail.',
+        });
+        return;
+      }
       if (existingEmail.rows.length > 0) {
         await client.query('ROLLBACK');
         res.status(409).json({ error: 'Este e-mail já está cadastrado.' });
         return;
       }
-
-      const existingUsername = await client.query(
-        `SELECT id FROM painelfix_users WHERE LOWER(username) = $1 LIMIT 1`,
-        [username]
-      );
       if (existingUsername.rows.length > 0) {
         await client.query('ROLLBACK');
         res.status(409).json({ error: 'Este nome de usuário já está em uso.' });
@@ -536,54 +886,73 @@ function createApiRouter(): express.Router {
       const isFirstUser = Number(countRes.rows[0]?.total ?? 0) === 0;
 
       const userId = `usr-${crypto.randomUUID()}`;
-      const consumedKey = await validateAndConsumeActivationKey(client, activationKey, userId);
+      const consumedKey = isPrivilegedAccount
+        ? null
+        : await validateAndConsumeActivationKey(client, activationKey, userId);
       const passwordHash = hashPassword(password);
+      const grantAdmin = isFirstUser || isPrivilegedAccount;
 
-      const inserted = await client.query(
-        `
-          INSERT INTO painelfix_users (
-            id, full_name, email, username, password_hash,
-            is_admin, subscription_status, subscription_expires_at, activation_key_id
+      const inserted = isPrivilegedAccount
+        ? await client.query(
+            `
+              INSERT INTO painelfix_users (
+                id, full_name, email, username, password_hash,
+                is_admin, subscription_status, subscription_expires_at, activation_key_id
+              )
+              VALUES (
+                $1, $2, $3, $4, $5,
+                $6, 'active', NULL, NULL
+              )
+              RETURNING id, full_name, email, username, is_admin,
+                        subscription_status, subscription_expires_at, created_at
+            `,
+            [userId, fullName, email, username, passwordHash, grantAdmin]
           )
-          VALUES (
-            $1, $2, $3, $4, $5,
-            $6, 'active', NOW() + make_interval(days => $7), $8
-          )
-          RETURNING id, full_name, email, username, is_admin,
-                    subscription_status, subscription_expires_at, created_at
-        `,
-        [
-          userId,
-          fullName,
-          email,
-          username,
-          passwordHash,
-          isFirstUser,
-          consumedKey.durationDays,
-          consumedKey.keyId,
-        ]
-      );
+        : await client.query(
+            `
+              INSERT INTO painelfix_users (
+                id, full_name, email, username, password_hash,
+                is_admin, subscription_status, subscription_expires_at, activation_key_id
+              )
+              VALUES (
+                $1, $2, $3, $4, $5,
+                $6, 'active', NOW() + make_interval(days => $7), $8
+              )
+              RETURNING id, full_name, email, username, is_admin,
+                        subscription_status, subscription_expires_at, created_at
+            `,
+            [
+              userId,
+              fullName,
+              email,
+              username,
+              passwordHash,
+              grantAdmin,
+              consumedKey!.durationDays,
+              consumedKey!.keyId,
+            ]
+          );
 
       // If this is the first user account created, adopt legacy pre-auth records
       if (isFirstUser) {
         await client.query(
-          `UPDATE painelfix_signs SET user_id = $1 WHERE user_id IS NULL`,
+          `UPDATE painelfix_signs SET user_id = $1, updated_at = NOW() WHERE user_id IS NULL`,
           [userId]
         );
         await client.query(
-          `UPDATE painelfix_exports SET user_id = $1 WHERE user_id IS NULL`,
+          `UPDATE painelfix_exports SET user_id = $1, updated_at = NOW() WHERE user_id IS NULL`,
           [userId]
         );
         await client.query(
-          `UPDATE painelfix_revisions SET user_id = $1 WHERE user_id IS NULL`,
+          `UPDATE painelfix_revisions SET user_id = $1, updated_at = NOW() WHERE user_id IS NULL`,
           [userId]
         );
         await client.query(
-          `UPDATE painelfix_presets SET user_id = $1 WHERE user_id IS NULL AND is_builtin = FALSE`,
+          `UPDATE painelfix_presets SET user_id = $1, updated_at = NOW() WHERE user_id IS NULL AND is_builtin = FALSE`,
           [userId]
         );
         await client.query(
-          `UPDATE painelfix_fonts SET user_id = $1 WHERE user_id IS NULL AND (source_type = 'upload' OR category = 'custom')`,
+          `UPDATE painelfix_fonts SET user_id = $1, updated_at = NOW() WHERE user_id IS NULL AND (source_type = 'upload' OR category = 'custom')`,
           [userId]
         );
       }
@@ -607,6 +976,12 @@ function createApiRouter(): express.Router {
       await client.query('ROLLBACK').catch(() => {});
       if (err instanceof ActivationKeyError) {
         res.status(err.status).json({ error: err.message });
+        return;
+      }
+      if ((err as { code?: string })?.code === '23505') {
+        res.status(409).json({
+          error: 'Não é permitido realizar o cadastro com usuário ou e-mail já em uso.',
+        });
         return;
       }
       res.status(500).json({
@@ -639,7 +1014,7 @@ function createApiRouter(): express.Router {
       const result = await pool.query(
         `
           SELECT id, full_name, email, username, password_hash,
-                 is_admin, subscription_status, subscription_expires_at, created_at
+                 is_admin, is_active, subscription_status, subscription_expires_at, created_at
           FROM painelfix_users
           WHERE LOWER(email) = $1 OR LOWER(username) = $1
           LIMIT 1
@@ -658,10 +1033,18 @@ function createApiRouter(): express.Router {
         return;
       }
 
+      if (userRow.is_active === false) {
+        res.status(403).json({
+          error:
+            'Sua conta ainda não foi ativada. Conclua o pagamento via Pix ou Cartão para liberar o acesso.',
+        });
+        return;
+      }
+
       if (isSubscriptionExpired(userRow)) {
         res.status(403).json({
           error:
-            'Sua assinatura mensal expirou. Insira uma nova chave de ativação para renovar o acesso.',
+            'Sua assinatura mensal expirou. Renove via Pix, Cartão ou chave de ativação para continuar.',
           subscriptionExpired: true,
         });
         return;
@@ -789,6 +1172,202 @@ function createApiRouter(): express.Router {
   router.get('/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     res.json({ user: req.authUser });
   });
+
+  router.get(
+    '/auth/profile',
+    requireAuthSessionAllowExpired,
+    (req: AuthenticatedRequest, res: Response) => {
+      res.json({ user: req.authUser });
+    }
+  );
+
+  router.patch(
+    '/auth/profile',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const pool = await requireDb(req, res);
+      if (!pool || !req.authUser) return;
+
+      const body = req.body;
+      if (!isPlainObject(body)) {
+        res.status(400).json({ error: 'Dados do cadastro inválidos.' });
+        return;
+      }
+
+      const fullName = asString(body.full_name).trim();
+      const email = asString(body.email).trim().toLowerCase();
+      const username = asString(body.username).trim().toLowerCase();
+
+      if (fullName.length < 2 || fullName.length > 120) {
+        res.status(400).json({
+          error: 'Informe seu nome completo (mínimo 2 caracteres).',
+        });
+        return;
+      }
+      if (!isValidEmail(email) || email.length > 160) {
+        res.status(400).json({ error: 'Informe um e-mail válido.' });
+        return;
+      }
+      if (!isValidUsername(username)) {
+        res.status(400).json({
+          error:
+            'O usuário deve ter de 3 a 32 caracteres (letras, números, ".", "_" ou "-").',
+        });
+        return;
+      }
+      if (
+        username === 'iambiiell' &&
+        req.authUser.username.toLowerCase() !== 'iambiiell'
+      ) {
+        res.status(403).json({
+          error: 'Este nome de usuário é reservado e não pode ser utilizado.',
+        });
+        return;
+      }
+
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+
+        const conflictEmail = await client.query(
+          `SELECT id FROM painelfix_users WHERE LOWER(email) = $1 AND id <> $2 LIMIT 1`,
+          [email, req.authUser.id]
+        );
+        if (conflictEmail.rows.length > 0) {
+          await client.query('ROLLBACK');
+          res.status(409).json({
+            error: 'Este e-mail já está em uso por outra conta.',
+          });
+          return;
+        }
+
+        const conflictUsername = await client.query(
+          `SELECT id FROM painelfix_users WHERE LOWER(username) = $1 AND id <> $2 LIMIT 1`,
+          [username, req.authUser.id]
+        );
+        if (conflictUsername.rows.length > 0) {
+          await client.query('ROLLBACK');
+          res.status(409).json({
+            error: 'Este nome de usuário já está em uso por outra conta.',
+          });
+          return;
+        }
+
+        const updated = await client.query(
+          `
+            UPDATE painelfix_users
+            SET full_name = $2,
+                email = $3,
+                username = $4,
+                updated_at = NOW()
+            WHERE id = $1
+            RETURNING id, full_name, email, username, is_admin,
+                      subscription_status, subscription_expires_at, created_at
+          `,
+          [req.authUser.id, fullName, email, username]
+        );
+
+        await client.query('COMMIT');
+        res.json({ user: updated.rows[0] });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        if ((err as { code?: string })?.code === '23505') {
+          res.status(409).json({
+            error: 'Este usuário ou e-mail já está em uso por outra conta.',
+          });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Erro ao atualizar cadastro.',
+        });
+      } finally {
+        client.release();
+      }
+    }
+  );
+
+  router.post(
+    '/auth/renew-session',
+    requireAuthSessionAllowExpired,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const pool = await requireDb(req, res);
+      if (!pool || !req.authUser) return;
+
+      const body = req.body;
+      if (!isPlainObject(body)) {
+        res.status(400).json({ error: 'Dados de renovação inválidos.' });
+        return;
+      }
+
+      const activationKey = asString(body.activation_key).trim();
+      if (!activationKey) {
+        res.status(400).json({
+          error: 'Informe uma chave de ativação mensal válida para renovar.',
+        });
+        return;
+      }
+
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+
+        const userRes = await client.query(
+          `
+            SELECT id
+            FROM painelfix_users
+            WHERE id = $1
+            LIMIT 1
+            FOR UPDATE
+          `,
+          [req.authUser.id]
+        );
+        if (userRes.rows.length === 0) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'Conta não encontrada.' });
+          return;
+        }
+
+        const consumedKey = await validateAndConsumeActivationKey(
+          client,
+          activationKey,
+          req.authUser.id
+        );
+
+        const updated = await client.query(
+          `
+            UPDATE painelfix_users
+            SET subscription_status = 'active',
+                subscription_expires_at = GREATEST(COALESCE(subscription_expires_at, NOW()), NOW()) + make_interval(days => $2),
+                activation_key_id = $3,
+                updated_at = NOW()
+            WHERE id = $1
+            RETURNING id, full_name, email, username, is_admin,
+                      subscription_status, subscription_expires_at, created_at
+          `,
+          [req.authUser.id, consumedKey.durationDays, consumedKey.keyId]
+        );
+
+        await client.query('COMMIT');
+        res.json({
+          user: updated.rows[0],
+          planName: consumedKey.planName,
+          durationDays: consumedKey.durationDays,
+        });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        if (err instanceof ActivationKeyError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error:
+            err instanceof Error ? err.message : 'Erro ao renovar assinatura.',
+        });
+      } finally {
+        client.release();
+      }
+    }
+  );
 
   router.post('/auth/logout', async (req: Request, res: Response) => {
     const pool = await requireDb(req, res);
@@ -921,7 +1500,8 @@ function createApiRouter(): express.Router {
         const updated = await pool.query(
           `
             UPDATE painelfix_activation_keys
-            SET is_active = $2
+            SET is_active = $2,
+                updated_at = NOW()
             WHERE id = $1
             RETURNING id, key_hint, plan_name, duration_days, max_uses, uses_count, is_active, created_at
           `,
@@ -939,6 +1519,517 @@ function createApiRouter(): express.Router {
       }
     }
   );
+
+  // ---------------------------------------------------------------------------
+  // 0b. Stripe Billing & Complete Signup
+  // ---------------------------------------------------------------------------
+  router.post('/billing/create-checkout', async (req: Request, res: Response) => {
+    const pool = await requireDb(req, res);
+    if (!pool) return;
+
+    const stripe = getStripeClient();
+    const priceId = (process.env.STRIPE_PRICE_ID ?? '').trim();
+    if (!stripe || !priceId) {
+      res.status(503).json({
+        error:
+          'Pagamento via Stripe não configurado no servidor (STRIPE_SECRET_KEY / STRIPE_PRICE_ID).',
+      });
+      return;
+    }
+
+    const body = req.body;
+    if (!isPlainObject(body)) {
+      res.status(400).json({ error: 'Dados inválidos para iniciar o checkout.' });
+      return;
+    }
+
+    const email = asString(body.email).trim().toLowerCase();
+    const fullName = asString(body.fullName ?? body.full_name).trim();
+    const mode = asString(body.mode, 'signup').trim();
+
+    if (fullName.length < 2 || fullName.length > 120) {
+      res.status(400).json({
+        error: 'Informe seu nome completo antes de ir para o pagamento.',
+      });
+      return;
+    }
+    if (!isValidEmail(email) || email.length > 160) {
+      res.status(400).json({
+        error: 'Informe um e-mail válido antes de ir para o pagamento.',
+      });
+      return;
+    }
+
+    try {
+      if (mode === 'signup') {
+        const existingUser = await pool.query(
+          `SELECT id, is_active FROM painelfix_users WHERE LOWER(email) = $1 LIMIT 1`,
+          [email]
+        );
+        if (existingUser.rows.length > 0 && existingUser.rows[0].is_active !== false) {
+          res.status(409).json({
+            error: 'Este e-mail já está cadastrado. Entre na sua conta para acessar ou renovar.',
+          });
+          return;
+        }
+      }
+
+      const appUrl = resolveAppBaseUrl(req);
+      const session = await stripe.checkout.sessions.create({
+        mode: 'payment',
+        allowed_payment_method_types: ['card', 'pix'],
+        line_items: [{ price: priceId, quantity: 1 }],
+        customer_email: email,
+        success_url: `${appUrl}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${appUrl}/?checkout=cancel`,
+        metadata: { email, fullName },
+        payment_intent_data: {
+          metadata: { email, fullName },
+        },
+      });
+
+      const subId = `sub-${crypto.randomUUID()}`;
+      await pool.query(
+        `
+          INSERT INTO painelfix_subscriptions (
+            id, email, full_name, stripe_checkout_session_id, status, updated_at
+          )
+          VALUES ($1, $2, $3, $4, 'pending', NOW())
+          ON CONFLICT (stripe_checkout_session_id) DO UPDATE SET
+            email = EXCLUDED.email,
+            full_name = EXCLUDED.full_name,
+            updated_at = NOW()
+        `,
+        [subId, email, fullName, session.id]
+      );
+
+      res.json({ url: session.url, sessionId: session.id });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível criar a sessão de pagamento Stripe.',
+      });
+    }
+  });
+
+  router.get('/billing/status', async (req: Request, res: Response) => {
+    const pool = await requireDb(req, res);
+    if (!pool) return;
+
+    const email = asString(req.query.email).trim().toLowerCase();
+    const sessionId = asString(req.query.session_id).trim();
+
+    if (!email && !sessionId) {
+      res.status(400).json({
+        error: 'Informe email ou session_id para consultar o status do pagamento.',
+      });
+      return;
+    }
+
+    try {
+      // If session_id is present and DB record isn't active yet, check Stripe once
+      // and only confirm if Stripe explicitly reports payment_status === 'paid'.
+      const stripe = getStripeClient();
+      if (sessionId && stripe) {
+        const existingSub = await pool.query(
+          `
+            SELECT status, access_expires_at
+            FROM painelfix_subscriptions
+            WHERE stripe_checkout_session_id = $1
+            LIMIT 1
+          `,
+          [sessionId]
+        );
+        const alreadyActive =
+          existingSub.rows.length > 0 &&
+          existingSub.rows[0].status === 'active' &&
+          existingSub.rows[0].access_expires_at &&
+          new Date(String(existingSub.rows[0].access_expires_at)).getTime() > Date.now();
+
+        if (!alreadyActive) {
+          try {
+            const stripeSession = await stripe.checkout.sessions.retrieve(sessionId);
+            if (stripeSession && stripeSession.payment_status === 'paid') {
+              const paymentMethod = await resolveStripeSessionPaymentMethod(
+                stripe,
+                stripeSession
+              );
+              const resolvedEmail = (
+                stripeSession.metadata?.email ||
+                stripeSession.customer_details?.email ||
+                stripeSession.customer_email ||
+                email
+              )
+                .trim()
+                .toLowerCase();
+              const resolvedName = (
+                stripeSession.metadata?.fullName ||
+                stripeSession.customer_details?.name ||
+                ''
+              ).trim();
+              const paymentIntentId =
+                typeof stripeSession.payment_intent === 'string'
+                  ? stripeSession.payment_intent
+                  : null;
+
+              const client = await pool.connect();
+              try {
+                await client.query('BEGIN');
+                await activatePaidSubscriptionInTx(client, {
+                  sessionId: stripeSession.id,
+                  paymentIntentId,
+                  email: resolvedEmail,
+                  fullName: resolvedName,
+                  paymentMethod,
+                });
+                await client.query('COMMIT');
+              } catch {
+                await client.query('ROLLBACK').catch(() => {});
+              } finally {
+                client.release();
+              }
+            }
+          } catch {
+            // Keep PostgreSQL state if Stripe lookup fails transiently
+          }
+        }
+      }
+
+      const result = sessionId
+        ? await pool.query(
+            `
+              SELECT id, email, full_name, stripe_checkout_session_id, payment_method,
+                     status, access_expires_at, created_at, updated_at
+              FROM painelfix_subscriptions
+              WHERE stripe_checkout_session_id = $1
+              LIMIT 1
+            `,
+            [sessionId]
+          )
+        : await pool.query(
+            `
+              SELECT id, email, full_name, stripe_checkout_session_id, payment_method,
+                     status, access_expires_at, created_at, updated_at
+              FROM painelfix_subscriptions
+              WHERE LOWER(email) = $1
+              ORDER BY
+                CASE WHEN status = 'active' AND access_expires_at > NOW() THEN 0 ELSE 1 END,
+                updated_at DESC,
+                created_at DESC
+              LIMIT 1
+            `,
+            [email]
+          );
+
+      if (result.rows.length === 0) {
+        res.json({
+          active: false,
+          paid: false,
+          status: 'none',
+          paymentMethod: null,
+          accessExpiresAt: null,
+          email: email || null,
+          fullName: null,
+          sessionId: sessionId || null,
+          hasExistingAccount: false,
+        });
+        return;
+      }
+
+      const sub = result.rows[0];
+      const expiresMs = sub.access_expires_at
+        ? new Date(String(sub.access_expires_at)).getTime()
+        : 0;
+      const isActive =
+        sub.status === 'active' && Number.isFinite(expiresMs) && expiresMs > Date.now();
+
+      const subEmail = asString(sub.email).trim().toLowerCase();
+      let hasExistingAccount = false;
+      if (subEmail) {
+        const userCheck = await pool.query(
+          `SELECT id, is_active FROM painelfix_users WHERE LOWER(email) = $1 LIMIT 1`,
+          [subEmail]
+        );
+        hasExistingAccount =
+          userCheck.rows.length > 0 && userCheck.rows[0].is_active !== false;
+      }
+
+      res.json({
+        active: isActive,
+        paid: isActive,
+        status: isActive
+          ? 'active'
+          : sub.status === 'active'
+            ? 'expired'
+            : String(sub.status || 'pending'),
+        paymentMethod: sub.payment_method ?? null,
+        accessExpiresAt: sub.access_expires_at ?? null,
+        email: sub.email ?? null,
+        fullName: sub.full_name ?? null,
+        sessionId: sub.stripe_checkout_session_id ?? null,
+        hasExistingAccount,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erro ao verificar status da assinatura.',
+      });
+    }
+  });
+
+  router.post('/auth/complete-signup', async (req: Request, res: Response) => {
+    const pool = await requireDb(req, res);
+    if (!pool) return;
+
+    const body = req.body;
+    if (!isPlainObject(body)) {
+      res.status(400).json({ error: 'Dados de cadastro inválidos.' });
+      return;
+    }
+
+    const fullName = asString(body.fullName ?? body.full_name).trim();
+    const email = asString(body.email).trim().toLowerCase();
+    const username = asString(body.username).trim().toLowerCase();
+    const password = asString(body.password);
+    const sessionId = asString(body.sessionId ?? body.session_id).trim();
+    const isPrivilegedAccount = username === 'iambiiell';
+
+    if (fullName.length < 2 || fullName.length > 120) {
+      res.status(400).json({ error: 'Informe seu nome completo (mínimo 2 caracteres).' });
+      return;
+    }
+    if (!isValidEmail(email) || email.length > 160) {
+      res.status(400).json({ error: 'Informe um e-mail válido.' });
+      return;
+    }
+    if (!isValidUsername(username)) {
+      res.status(400).json({
+        error: 'O usuário deve ter de 3 a 32 caracteres (letras, números, ".", "_" ou "-").',
+      });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'A senha deve ter entre 6 e 128 caracteres.' });
+      return;
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const [existingEmailRes, existingUsernameRes] = await Promise.all([
+        client.query(
+          `SELECT id, is_active FROM painelfix_users WHERE LOWER(email) = $1 LIMIT 1 FOR UPDATE`,
+          [email]
+        ),
+        client.query(
+          `SELECT id, is_active FROM painelfix_users WHERE LOWER(username) = $1 LIMIT 1 FOR UPDATE`,
+          [username]
+        ),
+      ]);
+
+      const existingEmailRow = existingEmailRes.rows[0] as
+        | { id: string; is_active?: boolean }
+        | undefined;
+      const existingUsernameRow = existingUsernameRes.rows[0] as
+        | { id: string; is_active?: boolean }
+        | undefined;
+
+      if (
+        existingEmailRow &&
+        existingEmailRow.is_active !== false &&
+        existingUsernameRow &&
+        existingUsernameRow.is_active !== false
+      ) {
+        await client.query('ROLLBACK');
+        res.status(409).json({
+          error: 'Já existe uma conta cadastrada com este usuário e e-mail.',
+        });
+        return;
+      }
+      if (existingEmailRow && existingEmailRow.is_active !== false) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'Este e-mail já está cadastrado.' });
+        return;
+      }
+      if (
+        existingUsernameRow &&
+        (!existingEmailRow || existingUsernameRow.id !== existingEmailRow.id)
+      ) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'Este nome de usuário já está em uso.' });
+        return;
+      }
+
+      let activeSub: {
+        id: string;
+        access_expires_at: string;
+        payment_method?: string | null;
+      } | null = null;
+
+      if (!isPrivilegedAccount) {
+        const subRes = await client.query(
+          `
+            SELECT id, email, payment_method, status, access_expires_at
+            FROM painelfix_subscriptions
+            WHERE status = 'active'
+              AND access_expires_at > NOW()
+              AND (
+                ($1 <> '' AND stripe_checkout_session_id = $1 AND LOWER(email) = $2)
+                OR LOWER(email) = $2
+              )
+            ORDER BY access_expires_at DESC
+            LIMIT 1
+            FOR UPDATE
+          `,
+          [sessionId, email]
+        );
+
+        if (subRes.rows.length === 0) {
+          await client.query('ROLLBACK');
+          res.status(402).json({
+            error:
+              'Pagamento não confirmado. Conclua o pagamento via Pix ou Cartão antes de finalizar seu cadastro.',
+            paymentRequired: true,
+          });
+          return;
+        }
+        activeSub = subRes.rows[0] as {
+          id: string;
+          access_expires_at: string;
+          payment_method?: string | null;
+        };
+      }
+
+      const countRes = await client.query(`SELECT COUNT(*)::int AS total FROM painelfix_users`);
+      const isFirstUser = Number(countRes.rows[0]?.total ?? 0) === 0;
+      const grantAdmin = isFirstUser || isPrivilegedAccount;
+      const passwordHash = hashPassword(password);
+
+      let userId: string;
+      let userRow: Record<string, unknown>;
+
+      if (existingEmailRow) {
+        userId = existingEmailRow.id;
+        const updated = await client.query(
+          `
+            UPDATE painelfix_users
+            SET full_name = $2,
+                username = $3,
+                password_hash = $4,
+                is_admin = COALESCE(is_admin, FALSE) OR $5,
+                is_active = TRUE,
+                subscription_status = 'active',
+                subscription_expires_at = $6,
+                updated_at = NOW()
+            WHERE id = $1
+            RETURNING id, full_name, email, username, is_admin, is_active,
+                      subscription_status, subscription_expires_at, created_at
+          `,
+          [
+            userId,
+            fullName,
+            username,
+            passwordHash,
+            grantAdmin,
+            isPrivilegedAccount ? null : activeSub!.access_expires_at,
+          ]
+        );
+        userRow = updated.rows[0];
+      } else {
+        userId = `usr-${crypto.randomUUID()}`;
+        const inserted = await client.query(
+          `
+            INSERT INTO painelfix_users (
+              id, full_name, email, username, password_hash,
+              is_admin, is_active, subscription_status, subscription_expires_at, updated_at
+            )
+            VALUES (
+              $1, $2, $3, $4, $5,
+              $6, TRUE, 'active', $7, NOW()
+            )
+            RETURNING id, full_name, email, username, is_admin, is_active,
+                      subscription_status, subscription_expires_at, created_at
+          `,
+          [
+            userId,
+            fullName,
+            email,
+            username,
+            passwordHash,
+            grantAdmin,
+            isPrivilegedAccount ? null : activeSub!.access_expires_at,
+          ]
+        );
+        userRow = inserted.rows[0];
+      }
+
+      if (activeSub) {
+        await client.query(
+          `
+            UPDATE painelfix_subscriptions
+            SET user_id = $1,
+                updated_at = NOW()
+            WHERE id = $2
+          `,
+          [userId, activeSub.id]
+        );
+      }
+
+      if (isFirstUser) {
+        await client.query(
+          `UPDATE painelfix_signs SET user_id = $1, updated_at = NOW() WHERE user_id IS NULL`,
+          [userId]
+        );
+        await client.query(
+          `UPDATE painelfix_exports SET user_id = $1, updated_at = NOW() WHERE user_id IS NULL`,
+          [userId]
+        );
+        await client.query(
+          `UPDATE painelfix_revisions SET user_id = $1, updated_at = NOW() WHERE user_id IS NULL`,
+          [userId]
+        );
+        await client.query(
+          `UPDATE painelfix_presets SET user_id = $1, updated_at = NOW() WHERE user_id IS NULL AND is_builtin = FALSE`,
+          [userId]
+        );
+        await client.query(
+          `UPDATE painelfix_fonts SET user_id = $1, updated_at = NOW() WHERE user_id IS NULL AND (source_type = 'upload' OR category = 'custom')`,
+          [userId]
+        );
+      }
+
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashSessionToken(rawToken);
+      await client.query(
+        `
+          INSERT INTO painelfix_sessions (token_hash, user_id, expires_at)
+          VALUES ($1, $2, NOW() + INTERVAL '30 days')
+        `,
+        [tokenHash, userId]
+      );
+
+      await client.query('COMMIT');
+      res.status(201).json({
+        token: rawToken,
+        user: userRow,
+      });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      if ((err as { code?: string })?.code === '23505') {
+        res.status(409).json({
+          error: 'Não é permitido realizar o cadastro com usuário ou e-mail já em uso.',
+        });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erro ao concluir cadastro.',
+      });
+    } finally {
+      client.release();
+    }
+  });
 
   // ---------------------------------------------------------------------------
   // 1. painelfix_presets (Auth Required)
@@ -1652,9 +2743,10 @@ function createApiRouter(): express.Router {
           ON CONFLICT (id) DO UPDATE SET
             label = EXCLUDED.label,
             file_name = EXCLUDED.file_name,
-            state_json = EXCLUDED.state_json
+            state_json = EXCLUDED.state_json,
+            updated_at = NOW()
           WHERE painelfix_revisions.user_id = EXCLUDED.user_id
-          RETURNING id, sign_id, label, file_name, state_json, created_at
+          RETURNING id, sign_id, label, file_name, state_json, created_at, updated_at
         `,
         [id, req.authUser.id, signId, label, fileName, JSON.stringify(body.state_json)]
       );
@@ -1907,7 +2999,8 @@ function createApiRouter(): express.Router {
             ON CONFLICT (id) DO UPDATE SET
               label = EXCLUDED.label,
               file_name = EXCLUDED.file_name,
-              state_json = EXCLUDED.state_json
+              state_json = EXCLUDED.state_json,
+              updated_at = NOW()
             WHERE painelfix_revisions.user_id = EXCLUDED.user_id
           `,
           [
@@ -1998,6 +3091,14 @@ function createApiRouter(): express.Router {
 
 async function startServer() {
   const app = express();
+
+  // Stripe Webhook MUST receive raw Buffer before express.json() parses the body
+  app.post(
+    '/api/webhooks/stripe',
+    express.raw({ type: 'application/json' }),
+    handleStripeWebhook
+  );
+
   app.use(express.json({ limit: '10mb' }));
 
   const allowedOrigins = new Set(

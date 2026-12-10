@@ -1,16 +1,19 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   ArrowRight,
   AtSign,
   CheckCircle2,
   CloudOff,
+  CreditCard,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
   Lock,
   Mail,
+  QrCode,
+  RefreshCw,
   Sparkles,
   User,
   UserPlus,
@@ -19,8 +22,12 @@ import { AuthResponse } from '../types/sign';
 import {
   ApiOfflineError,
   ApiSubscriptionExpiredError,
+  BillingStatusResponse,
   bootstrapFirstActivationKey,
+  completeStripeSignup,
+  createStripeCheckout,
   fetchAuthSetupStatus,
+  fetchBillingStatus,
   fetchHealth,
   loginAccount,
   registerAccount,
@@ -50,6 +57,7 @@ export function AuthScreen({
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [activationKey, setActivationKey] = useState('');
+  const [useActivationKeyMode, setUseActivationKeyMode] = useState(false);
   const [renewalKey, setRenewalKey] = useState('');
   const [needsRenewal, setNeedsRenewal] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -57,9 +65,88 @@ export function AuthScreen({
   const [needsFirstAdminSetup, setNeedsFirstAdminSetup] = useState(false);
   const [isGeneratingFirstKey, setIsGeneratingFirstKey] = useState(false);
 
+  const [checkoutSessionId, setCheckoutSessionId] = useState<string>('');
+  const [billingStatus, setBillingStatus] = useState<BillingStatusResponse | null>(null);
+  const [isStartingCheckout, setIsStartingCheckout] = useState(false);
+  const [isCheckingBilling, setIsCheckingBilling] = useState(false);
+
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(initialNotice);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [serverOnline, setServerOnline] = useState<boolean | null>(null);
+
+  const applyBillingResult = useCallback(
+    (status: BillingStatusResponse, fromCheckoutReturn: boolean) => {
+      setBillingStatus(status);
+      if (status.sessionId) {
+        setCheckoutSessionId(status.sessionId);
+      }
+      if (status.fullName && !fullName.trim()) {
+        setFullName(status.fullName);
+      }
+      if (status.email && !email.trim()) {
+        setEmail(status.email);
+      }
+
+      if (status.active) {
+        if (status.hasExistingAccount) {
+          setTab('login');
+          if (status.email) {
+            setIdentifier(status.email);
+          }
+          setNeedsRenewal(false);
+          setErrorMessage(null);
+          setSuccessMessage(
+            'Pagamento confirmado! Sua assinatura mensal foi renovada por 30 dias. Entre com sua senha para acessar.'
+          );
+        } else {
+          setTab('register');
+          setErrorMessage(null);
+          setSuccessMessage(
+            `Pagamento confirmado${
+              status.paymentMethod === 'pix'
+                ? ' via Pix'
+                : status.paymentMethod === 'card'
+                  ? ' via Cartão'
+                  : ''
+            }! Defina seu usuário e senha abaixo para concluir o cadastro.`
+          );
+        }
+      } else if (fromCheckoutReturn) {
+        setTab('register');
+        setSuccessMessage(null);
+        setErrorMessage(null);
+      }
+    },
+    [email, fullName]
+  );
+
+  const checkBilling = useCallback(
+    async (
+      params: { email?: string; sessionId?: string },
+      fromCheckoutReturn = false
+    ) => {
+      if (!params.email && !params.sessionId) return null;
+      setIsCheckingBilling(true);
+      try {
+        const res = await fetchBillingStatus(params);
+        applyBillingResult(res, fromCheckoutReturn);
+        return res;
+      } catch (err) {
+        if (fromCheckoutReturn) {
+          setErrorMessage(
+            err instanceof Error
+              ? err.message
+              : 'Não foi possível verificar o pagamento no momento.'
+          );
+        }
+        return null;
+      } finally {
+        setIsCheckingBilling(false);
+      }
+    },
+    [applyBillingResult]
+  );
 
   useEffect(() => {
     let active = true;
@@ -86,9 +173,53 @@ export function AuthScreen({
     };
   }, []);
 
+  // Detect return from Stripe Checkout (?checkout=success&session_id=... or ?checkout=cancel)
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const checkout = params.get('checkout');
+      const returnedSessionId = (params.get('session_id') ?? '').trim();
+
+      if (!checkout) return;
+
+      const cleanUrl = `${window.location.pathname}${window.location.hash || ''}`;
+      window.history.replaceState({}, document.title, cleanUrl);
+
+      if (checkout === 'cancel') {
+        setTab('register');
+        setSuccessMessage(null);
+        setErrorMessage(
+          'Pagamento cancelado. Clique em "Pagar com Pix ou Cartão" quando desejar continuar.'
+        );
+        return;
+      }
+
+      if (checkout === 'success' && returnedSessionId) {
+        setTab('register');
+        setCheckoutSessionId(returnedSessionId);
+        void checkBilling({ sessionId: returnedSessionId }, true);
+      }
+    } catch {
+      // Ignore URL parsing issues
+    }
+  }, [checkBilling]);
+
+  // Poll automatically while awaiting Pix / async confirmation after returning from Stripe
+  useEffect(() => {
+    if (!checkoutSessionId) return;
+    if (billingStatus?.active) return;
+
+    const timer = window.setInterval(() => {
+      void checkBilling({ sessionId: checkoutSessionId }, true);
+    }, 3500);
+
+    return () => window.clearInterval(timer);
+  }, [checkoutSessionId, billingStatus?.active, checkBilling]);
+
   const switchTab = (next: AuthTab) => {
     setTab(next);
     setErrorMessage(null);
+    setSuccessMessage(null);
     setPassword('');
     setShowPassword(false);
     setNeedsRenewal(false);
@@ -100,6 +231,7 @@ export function AuthScreen({
     setIsGeneratingFirstKey(true);
     try {
       const generated = await bootstrapFirstActivationKey();
+      setUseActivationKeyMode(true);
       setActivationKey(generated);
       setNeedsFirstAdminSetup(false);
     } catch (err) {
@@ -113,6 +245,47 @@ export function AuthScreen({
     }
   };
 
+  const handleStartStripeCheckout = async (mode: 'signup' | 'renew') => {
+    const cleanName = fullName.trim();
+    const cleanEmail = (mode === 'renew' && identifier.includes('@')
+      ? identifier
+      : email
+    )
+      .trim()
+      .toLowerCase();
+
+    if (mode === 'signup' && cleanName.length < 2) {
+      setErrorMessage('Informe seu nome completo antes de ir para o pagamento.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      setErrorMessage('Informe um endereço de e-mail válido antes de pagar.');
+      return;
+    }
+
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    setIsStartingCheckout(true);
+    try {
+      const res = await createStripeCheckout({
+        email: cleanEmail,
+        fullName: cleanName || cleanEmail.split('@')[0],
+        mode,
+      });
+      if (res.sessionId) {
+        setCheckoutSessionId(res.sessionId);
+      }
+      window.location.href = res.url;
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível iniciar o pagamento via Stripe.'
+      );
+      setIsStartingCheckout(false);
+    }
+  };
+
   const handleLoginSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const cleanId = identifier.trim();
@@ -121,7 +294,7 @@ export function AuthScreen({
       return;
     }
     if (needsRenewal && !renewalKey.trim()) {
-      setErrorMessage('Informe a nova chave de ativação mensal para renovar.');
+      setErrorMessage('Informe a nova chave de ativação mensal ou pague via Pix/Cartão para renovar.');
       return;
     }
 
@@ -159,12 +332,23 @@ export function AuthScreen({
     }
   };
 
+  const isSubscriptionExemptUser =
+    username.trim().toLowerCase() === 'iambiiell';
+  const hasConfirmedStripePayment = Boolean(billingStatus?.active);
+  const canSubmitWithActivationKey =
+    useActivationKeyMode && activationKey.trim().length >= 6;
+  const canCompleteRegistration =
+    isSubscriptionExemptUser ||
+    hasConfirmedStripePayment ||
+    canSubmitWithActivationKey;
+
   const handleRegisterSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const cleanName = fullName.trim();
     const cleanEmail = email.trim().toLowerCase();
     const cleanUsername = username.trim().toLowerCase();
     const cleanKey = activationKey.trim().toUpperCase();
+    const exemptFromPayment = cleanUsername === 'iambiiell';
 
     if (cleanName.length < 2) {
       setErrorMessage('Informe seu nome completo (mínimo 2 caracteres).');
@@ -184,9 +368,14 @@ export function AuthScreen({
       setErrorMessage('A senha deve ter pelo menos 6 caracteres.');
       return;
     }
-    if (cleanKey.length < 6) {
+
+    if (
+      !exemptFromPayment &&
+      !hasConfirmedStripePayment &&
+      !(useActivationKeyMode && cleanKey.length >= 6)
+    ) {
       setErrorMessage(
-        'Informe uma chave de ativação mensal válida para criar sua conta.'
+        'Conclua o pagamento via Pix ou Cartão antes de ativar sua conta.'
       );
       return;
     }
@@ -195,13 +384,22 @@ export function AuthScreen({
     setIsSubmitting(true);
     setForceOfflineMode(false);
     try {
-      const auth = await registerAccount({
-        full_name: cleanName,
-        email: cleanEmail,
-        username: cleanUsername,
-        password,
-        activation_key: cleanKey,
-      });
+      const auth =
+        useActivationKeyMode && cleanKey.length >= 6 && !exemptFromPayment
+          ? await registerAccount({
+              full_name: cleanName,
+              email: cleanEmail,
+              username: cleanUsername,
+              password,
+              activation_key: cleanKey,
+            })
+          : await completeStripeSignup({
+              fullName: cleanName,
+              email: cleanEmail,
+              username: cleanUsername,
+              password,
+              sessionId: checkoutSessionId || billingStatus?.sessionId || undefined,
+            });
       onAuthenticated(auth);
     } catch (err) {
       if (err instanceof ApiOfflineError) {
@@ -258,7 +456,7 @@ export function AuthScreen({
             <div className="mt-4 rounded-md border border-slate-800 bg-black px-3 py-2 flex items-center justify-between font-mono text-xs tracking-wider">
               <span className="text-amber-400 font-bold">001</span>
               <span className="text-amber-300 truncate mx-3">
-                PAINELFIX ASSINATURA MENSAL
+                PAINELFIX · CARTÃO OU PIX
               </span>
               <span className="text-[10px] text-amber-500/70">PRO</span>
             </div>
@@ -286,12 +484,22 @@ export function AuthScreen({
                   : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
-              Criar Conta
+              Assinatura e Cadastro
             </button>
           </div>
 
           {/* Form Body */}
           <div className="p-6 space-y-4">
+            {successMessage && (
+              <div
+                role="status"
+                className="flex items-start gap-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <span>{successMessage}</span>
+              </div>
+            )}
+
             {errorMessage && (
               <div
                 role="alert"
@@ -361,24 +569,48 @@ export function AuthScreen({
                 </div>
 
                 {needsRenewal && (
-                  <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-2">
-                    <label
-                      htmlFor="login-renewal-key"
-                      className="block text-xs font-semibold text-amber-300"
+                  <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-amber-300">
+                        Renovar assinatura (30 dias)
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={isStartingCheckout}
+                      onClick={() => void handleStartStripeCheckout('renew')}
+                      className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-semibold text-xs py-2 px-3 transition-colors cursor-pointer"
                     >
-                      Chave de ativação mensal para renovação
-                    </label>
-                    <div className="relative">
-                      <KeyRound className="w-4 h-4 text-amber-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        id="login-renewal-key"
-                        type="text"
-                        required
-                        value={renewalKey}
-                        onChange={(e) => setRenewalKey(e.target.value.toUpperCase())}
-                        placeholder="PFX-XXXX-XXXX-XXXX"
-                        className="w-full rounded-lg border border-amber-500/50 bg-slate-950 pl-9 pr-3 py-2 text-sm font-mono tracking-wider text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-                      />
+                      {isStartingCheckout ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <>
+                          <QrCode className="w-3.5 h-3.5" />
+                          <CreditCard className="w-3.5 h-3.5" />
+                        </>
+                      )}
+                      <span>Pagar renovação com Pix ou Cartão</span>
+                    </button>
+
+                    <div className="pt-1 border-t border-amber-500/20">
+                      <label
+                        htmlFor="login-renewal-key"
+                        className="block text-[11px] font-medium text-amber-200 mb-1"
+                      >
+                        Ou informe uma chave de ativação mensal
+                      </label>
+                      <div className="relative">
+                        <KeyRound className="w-4 h-4 text-amber-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          id="login-renewal-key"
+                          type="text"
+                          value={renewalKey}
+                          onChange={(e) => setRenewalKey(e.target.value.toUpperCase())}
+                          placeholder="PFX-XXXX-XXXX-XXXX"
+                          className="w-full rounded-lg border border-amber-500/50 bg-slate-950 pl-9 pr-3 py-2 text-xs font-mono tracking-wider text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                        />
+                      </div>
                     </div>
                   </div>
                 )}
@@ -397,7 +629,7 @@ export function AuthScreen({
                     {isSubmitting
                       ? 'Validando...'
                       : needsRenewal
-                        ? 'Renovar assinatura e entrar'
+                        ? 'Renovar com chave e entrar'
                         : 'Entrar no PainelFix'}
                   </span>
                 </button>
@@ -447,6 +679,157 @@ export function AuthScreen({
                     />
                   </div>
                 </div>
+
+                {/* Step 1: Payment / Access Pass */}
+                {isSubscriptionExemptUser ? (
+                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 flex items-start gap-2.5">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                    <div className="text-xs text-emerald-200 leading-relaxed">
+                      <span className="font-semibold">Acesso liberado para iambiiell:</span>{' '}
+                      não é necessário realizar pagamento de assinatura. Sua conta terá acesso completo ao sistema.
+                    </div>
+                  </div>
+                ) : hasConfirmedStripePayment ? (
+                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-emerald-200">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <span>Passe de acesso ativo (30 dias)</span>
+                      </div>
+                      <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                        {billingStatus?.paymentMethod === 'pix'
+                          ? 'Pix pago'
+                          : 'Pago'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-emerald-200/85">
+                      Pagamento confirmado para <span className="font-medium">{billingStatus?.email || email}</span>. Escolha seu usuário e senha abaixo para entrar.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-amber-500/35 bg-slate-950/75 p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-amber-300">
+                        Passe de Acesso Mensal (30 dias)
+                      </span>
+                      <span className="text-[10px] text-slate-400">
+                        Cartão ou Pix (BRL)
+                      </span>
+                    </div>
+
+                    {checkoutSessionId && billingStatus?.status === 'pending' ? (
+                      <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 flex items-center justify-between gap-2 text-xs text-amber-200">
+                        <div className="flex items-center gap-2">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400 shrink-0" />
+                          <span>Aguardando confirmação do pagamento (Pix ou Cartão)...</span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isCheckingBilling}
+                          onClick={() =>
+                            void checkBilling(
+                              {
+                                sessionId: checkoutSessionId,
+                                email: email.trim().toLowerCase() || undefined,
+                              },
+                              true
+                            )
+                          }
+                          className="shrink-0 text-[11px] font-semibold underline hover:text-amber-100 cursor-pointer"
+                        >
+                          Verificar
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        Para liberar a ativação do cadastro, realize o pagamento do passe mensal via Cartão ou Pix.
+                      </p>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={isStartingCheckout}
+                      onClick={() => void handleStartStripeCheckout('signup')}
+                      className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 active:bg-emerald-600 disabled:opacity-60 text-slate-950 font-semibold text-xs py-2.5 px-3 transition-colors cursor-pointer disabled:cursor-wait"
+                    >
+                      {isStartingCheckout ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <>
+                          <QrCode className="w-4 h-4 shrink-0" />
+                          <CreditCard className="w-4 h-4 shrink-0" />
+                        </>
+                      )}
+                      <span>
+                        {isStartingCheckout
+                          ? 'Abrindo Stripe Checkout...'
+                          : 'Pagar com Pix ou Cartão'}
+                      </span>
+                    </button>
+
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={isCheckingBilling || !email.trim()}
+                        onClick={() =>
+                          void checkBilling(
+                            { email: email.trim().toLowerCase() },
+                            true
+                          )
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-amber-300 disabled:opacity-40 cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${isCheckingBilling ? 'animate-spin' : ''}`}
+                        />
+                        <span>Já paguei — verificar e-mail</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setUseActivationKeyMode((prev) => !prev)}
+                        className="text-[11px] text-slate-400 hover:text-slate-200 underline cursor-pointer"
+                      >
+                        {useActivationKeyMode ? 'Ocultar chave' : 'Usar chave'}
+                      </button>
+                    </div>
+
+                    {useActivationKeyMode && (
+                      <div className="pt-2 border-t border-slate-800 space-y-2">
+                        <div className="relative">
+                          <KeyRound className="w-4 h-4 text-amber-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            id="reg-activation-key"
+                            type="text"
+                            autoComplete="off"
+                            value={activationKey}
+                            onChange={(e) =>
+                              setActivationKey(e.target.value.toUpperCase())
+                            }
+                            placeholder="PFX-XXXX-XXXX-XXXX"
+                            className="w-full rounded-lg border border-amber-500/40 bg-slate-900 pl-9 pr-3 py-2 text-xs font-mono tracking-wider text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                          />
+                        </div>
+                        {needsFirstAdminSetup && (
+                          <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-2 flex items-center justify-between gap-2">
+                            <p className="text-[11px] text-amber-200/90 leading-snug">
+                              Primeiro acesso admin: gerar 1ª chave.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => void handleBootstrapFirstKey()}
+                              disabled={isGeneratingFirstKey}
+                              className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-[11px] font-semibold text-amber-200 cursor-pointer"
+                            >
+                              <Sparkles className="w-3 h-3" />
+                              <span>Gerar</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div>
                   <label
@@ -508,59 +891,10 @@ export function AuthScreen({
                   </div>
                 </div>
 
-                <div>
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <label
-                      htmlFor="reg-activation-key"
-                      className="block text-xs font-medium text-amber-300"
-                    >
-                      Chave de ativação (assinatura mensal)
-                    </label>
-                    <span className="text-[10px] text-slate-400">Validade: 30 dias</span>
-                  </div>
-                  <div className="relative">
-                    <KeyRound className="w-4 h-4 text-amber-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      id="reg-activation-key"
-                      type="text"
-                      autoComplete="off"
-                      required
-                      value={activationKey}
-                      onChange={(e) => setActivationKey(e.target.value.toUpperCase())}
-                      placeholder="PFX-XXXX-XXXX-XXXX"
-                      className="w-full rounded-lg border border-amber-500/40 bg-slate-950/90 pl-9 pr-3 py-2 text-sm font-mono tracking-wider text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-                    />
-                  </div>
-                  <p className="text-[11px] text-slate-400 mt-1">
-                    Necessária para liberar o acesso ao sistema mediante assinatura mensal.
-                  </p>
-
-                  {needsFirstAdminSetup && (
-                    <div className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5 flex items-center justify-between gap-2">
-                      <p className="text-[11px] text-amber-200/90 leading-snug">
-                        Primeiro acesso do administrador: gere sua chave inicial única.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => void handleBootstrapFirstKey()}
-                        disabled={isGeneratingFirstKey}
-                        className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-[11px] font-semibold text-amber-200 cursor-pointer disabled:opacity-50"
-                      >
-                        {isGeneratingFirstKey ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <Sparkles className="w-3 h-3" />
-                        )}
-                        <span>Gerar 1ª chave</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-
                 <button
                   type="submit"
-                  disabled={isSubmitting}
-                  className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500 hover:bg-amber-400 active:bg-amber-600 disabled:opacity-60 text-slate-950 font-semibold text-sm py-2.5 px-4 transition-colors cursor-pointer disabled:cursor-wait mt-1"
+                  disabled={isSubmitting || !canCompleteRegistration}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500 hover:bg-amber-400 active:bg-amber-600 disabled:opacity-50 text-slate-950 font-semibold text-sm py-2.5 px-4 transition-colors cursor-pointer disabled:cursor-not-allowed mt-1"
                 >
                   {isSubmitting ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
@@ -568,7 +902,13 @@ export function AuthScreen({
                     <UserPlus className="w-4 h-4" />
                   )}
                   <span>
-                    {isSubmitting ? 'Ativando conta...' : 'Ativar assinatura e criar conta'}
+                    {isSubmitting
+                      ? 'Concluindo cadastro...'
+                      : isSubscriptionExemptUser
+                        ? 'Criar conta com acesso completo'
+                        : canCompleteRegistration
+                          ? 'Concluir cadastro e entrar'
+                          : 'Pague para liberar o cadastro'}
                   </span>
                 </button>
               </form>
@@ -590,7 +930,7 @@ export function AuthScreen({
               <p className="text-[11px] text-center text-slate-500 leading-relaxed">
                 {serverOnline === false
                   ? 'Sem conexão com a API no momento — o modo local salva seus letreiros e edições diretamente neste navegador.'
-                  : 'Com sua assinatura mensal ativa, seus letreiros, fontes, edições e presets sincronizam na nuvem em qualquer dispositivo.'}
+                  : 'Com sua assinatura ativa, seus letreiros, fontes, edições e presets sincronizam na nuvem em qualquer dispositivo.'}
               </p>
             </div>
           </div>

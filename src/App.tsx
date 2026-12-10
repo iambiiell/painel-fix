@@ -3,6 +3,7 @@ import { ActivationKeysModal } from './components/ActivationKeysModal';
 import { AuthScreen } from './components/AuthScreen';
 import { CanvasPreview, CanvasToolMode } from './components/CanvasPreview';
 import { HeaderBar } from './components/HeaderBar';
+import { ProfileModal } from './components/ProfileModal';
 import { SidebarControls, SidebarTab } from './components/SidebarControls';
 import {
   BUILTIN_FONTS,
@@ -197,9 +198,21 @@ function hasSavedLocalBatchWorkspace(): boolean {
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
-  const [guestLocalMode, setGuestLocalMode] = useState<boolean>(() => isForceOfflineMode());
+  const [guestLocalMode, setGuestLocalMode] = useState<boolean>(() => {
+    try {
+      const qs = new URLSearchParams(window.location.search);
+      if (qs.has('checkout')) {
+        setForceOfflineMode(false);
+        return false;
+      }
+    } catch {
+      // ignore
+    }
+    return isForceOfflineMode();
+  });
   const [showAuthOverlay, setShowAuthOverlay] = useState<boolean>(false);
   const [showKeysModal, setShowKeysModal] = useState<boolean>(false);
+  const [showProfileModal, setShowProfileModal] = useState<boolean>(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
   const hasLocalWorkspaceRef = useRef<boolean>(hasSavedLocalBatchWorkspace());
@@ -2236,6 +2249,7 @@ export default function App() {
     setGuestLocalMode(false);
     setShowAuthOverlay(false);
     setShowKeysModal(false);
+    setShowProfileModal(false);
     setAuthNotice(null);
   };
 
@@ -2271,6 +2285,7 @@ export default function App() {
           setAuthNotice(null);
           setShowAuthOverlay(true);
         }}
+        onOpenProfile={() => setShowProfileModal(true)}
         onOpenActivationKeys={() => setShowKeysModal(true)}
         onLogout={handleLogout}
         onExportPng={() => void handleExportPng()}
@@ -2280,6 +2295,19 @@ export default function App() {
       <ActivationKeysModal
         open={showKeysModal}
         onClose={() => setShowKeysModal(false)}
+      />
+
+      <ProfileModal
+        open={showProfileModal}
+        user={currentUser}
+        onClose={() => setShowProfileModal(false)}
+        onUserUpdated={(updatedUser) => setCurrentUser(updatedUser)}
+        onSessionExpired={(msg) => {
+          setShowProfileModal(false);
+          handleUnauthorizedSession(msg);
+        }}
+        onOpenActivationKeys={() => setShowKeysModal(true)}
+        onLogout={handleLogout}
       />
 
       <main className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">

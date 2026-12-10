@@ -12,6 +12,7 @@ import {
   User,
 } from 'lucide-react';
 import { AuthUser, SyncStatus } from '../types/sign';
+import { getSubscriptionSummary } from '../utils/subscription';
 
 interface HeaderBarProps {
   batchCount: number;
@@ -22,6 +23,7 @@ interface HeaderBarProps {
   currentUser: AuthUser | null;
   onSyncNow: () => void;
   onOpenLogin: () => void;
+  onOpenProfile: () => void;
   onOpenActivationKeys: () => void;
   onLogout: () => void;
   onExportPng: () => void;
@@ -37,6 +39,7 @@ export function HeaderBar({
   currentUser,
   onSyncNow,
   onOpenLogin,
+  onOpenProfile,
   onOpenActivationKeys,
   onLogout,
   onExportPng,
@@ -49,12 +52,7 @@ export function HeaderBar({
       })
     : null;
 
-  const remainingDays = (() => {
-    if (!currentUser?.subscription_expires_at) return null;
-    const ms = new Date(currentUser.subscription_expires_at).getTime() - Date.now();
-    if (!Number.isFinite(ms)) return null;
-    return Math.max(0, Math.ceil(ms / (1000 * 60 * 60 * 24)));
-  })();
+  const subscription = currentUser ? getSubscriptionSummary(currentUser) : null;
 
   const statusLabel =
     syncStatus === 'syncing'
@@ -134,22 +132,55 @@ export function HeaderBar({
 
       <div className="flex items-center gap-2 shrink-0">
         {currentUser ? (
-          <div className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 pl-2.5 pr-1 py-1">
-            <User className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span
-              title={`${currentUser.full_name} (@${currentUser.username})`}
-              className="hidden sm:inline text-xs font-medium text-slate-200 max-w-[130px] truncate"
+          <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/70 p-1">
+            <button
+              type="button"
+              onClick={onOpenProfile}
+              title={
+                subscription
+                  ? `${currentUser.full_name} (@${currentUser.username}) — ${subscription.headline}. Clique para ver cadastro e assinatura.`
+                  : 'Abrir meu cadastro e assinatura'
+              }
+              className="relative inline-flex items-center gap-1.5 px-2 py-1 rounded-md hover:bg-slate-800/90 transition-colors cursor-pointer min-w-0"
             >
-              {currentUser.full_name}
-            </span>
-            {remainingDays !== null && !currentUser.is_admin && (
-              <span
-                title="Tempo restante da assinatura mensal"
-                className="hidden xl:inline text-[10px] px-1.5 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 whitespace-nowrap"
-              >
-                {remainingDays}d restantes
+              <User
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  subscription?.state === 'expired'
+                    ? 'text-red-400'
+                    : subscription?.state === 'expiring_soon'
+                      ? 'text-amber-400'
+                      : 'text-amber-400'
+                }`}
+              />
+              {subscription &&
+                (subscription.state === 'expired' ||
+                  subscription.state === 'expiring_soon') && (
+                  <span
+                    className={`xl:hidden w-2 h-2 rounded-full shrink-0 ${
+                      subscription.state === 'expired'
+                        ? 'bg-red-400'
+                        : 'bg-amber-400'
+                    }`}
+                    aria-hidden="true"
+                  />
+                )}
+              <span className="hidden sm:inline text-xs font-medium text-slate-200 max-w-[130px] truncate">
+                {currentUser.full_name}
               </span>
-            )}
+              {subscription && !currentUser.is_admin && (
+                <span
+                  className={`hidden xl:inline text-[10px] px-1.5 py-0.5 rounded border whitespace-nowrap font-medium ${
+                    subscription.state === 'expired'
+                      ? 'border-red-500/40 bg-red-500/15 text-red-300'
+                      : subscription.state === 'expiring_soon'
+                        ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                        : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  }`}
+                >
+                  {subscription.badgeLabel}
+                </span>
+              )}
+            </button>
             {currentUser.is_admin && (
               <button
                 type="button"

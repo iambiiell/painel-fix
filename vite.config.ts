@@ -26,6 +26,7 @@ const NODE_ONLY_MODULES = new Set([
   'dgram',
   'http2',
   'readline',
+  'stripe',
 ]);
 
 export default defineConfig(() => {
@@ -74,7 +75,7 @@ export default defineConfig(() => {
       },
     },
     optimizeDeps: {
-      exclude: ['pg', 'pg-native', 'express', 'dotenv', 'fs', 'net', 'tls', 'dns'],
+      exclude: ['pg', 'pg-native', 'express', 'dotenv', 'fs', 'net', 'tls', 'dns', 'stripe'],
     },
     build: {
       outDir: 'dist',
@@ -93,6 +94,7 @@ export default defineConfig(() => {
           'tls',
           'dns',
           'child_process',
+          'stripe',
           /^node:/,
         ],
       },
