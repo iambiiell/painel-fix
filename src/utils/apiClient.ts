@@ -1,14 +1,30 @@
 import {
+  ActivationKeyRecord,
   AuthResponse,
   AuthUser,
   DbExportRecord,
   DbFontRecord,
   DbPresetRecord,
   DbSignRecord,
+  GeneratedActivationKey,
   SignRevisionRecord,
 } from '../types/sign';
 
 const FORCE_OFFLINE_KEY = 'painelfix_force_offline_v1';
+
+const API_BASE_URL = (() => {
+  try {
+    const raw = import.meta.env?.VITE_API_BASE_URL;
+    return typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+  } catch {
+    return '';
+  }
+})();
+
+function resolveApiUrl(url: string): string {
+  if (!API_BASE_URL || /^https?:\/\//i.test(url)) return url;
+  return `${API_BASE_URL}${url.startsWith('/') ? url : `/${url}`}`;
+}
 
 // Strictly in-memory session token (never stored in localStorage/sessionStorage)
 let inMemoryAuthToken: string | null = null;
@@ -41,6 +57,17 @@ export class ApiUnauthorizedError extends Error {
   constructor(message = 'Autenticação necessária. Faça login novamente.') {
     super(message);
     this.name = 'ApiUnauthorizedError';
+  }
+}
+
+export class ApiSubscriptionExpiredError extends Error {
+  readonly subscriptionExpired = true;
+
+  constructor(
+    message = 'Sua assinatura mensal expirou. Renove com uma nova chave de ativação.'
+  ) {
+    super(message);
+    this.name = 'ApiSubscriptionExpiredError';
   }
 }
 
@@ -123,7 +150,7 @@ async function requestJson<T>(
       headers.Authorization = `Bearer ${inMemoryAuthToken}`;
     }
 
-    const response = await fetch(url, {
+    const response = await fetch(resolveApiUrl(url), {
       ...init,
       headers,
       signal: controller.signal,
@@ -137,7 +164,7 @@ async function requestJson<T>(
       try {
         data = JSON.parse(rawText);
       } catch {
-        // Non-JSON body (e.g., HTML SPA fallback when backend is not running)
+        // Non-JSON body (e.g., HTML SPA fallback or static host 404 page)
         if (!contentType.includes('application/json')) {
           throw new ApiOfflineError('API PainelFix indisponível neste ambiente.');
         }
@@ -147,11 +174,20 @@ async function requestJson<T>(
 
     const parsedObj = isPlainRecord(data) ? data : {};
 
-    if (response.status === 503 || parsedObj.offline === true) {
+    // Static hosting (e.g., Netlify without functions) or unreachable gateway -> silent local fallback
+    if (
+      response.status === 404 ||
+      response.status === 405 ||
+      response.status === 502 ||
+      response.status === 503 ||
+      response.status === 504 ||
+      parsedObj.offline === true ||
+      (!response.ok && !contentType.includes('application/json'))
+    ) {
       throw new ApiOfflineError(
         typeof parsedObj.error === 'string'
           ? parsedObj.error
-          : 'Banco de dados Aiven indisponível no momento.'
+          : 'Servidor indisponível neste ambiente. Usando armazenamento local.'
       );
     }
 
@@ -160,6 +196,14 @@ async function requestJson<T>(
         typeof parsedObj.error === 'string'
           ? parsedObj.error
           : 'Autenticação necessária. Faça login novamente.'
+      );
+    }
+
+    if (response.status === 403 && parsedObj.subscriptionExpired === true) {
+      throw new ApiSubscriptionExpiredError(
+        typeof parsedObj.error === 'string'
+          ? parsedObj.error
+          : 'Sua assinatura mensal expirou. Renove com uma nova chave de ativação.'
       );
     }
 
@@ -177,7 +221,11 @@ async function requestJson<T>(
 
     return data as T;
   } catch (err) {
-    if (err instanceof ApiOfflineError || err instanceof ApiUnauthorizedError) {
+    if (
+      err instanceof ApiOfflineError ||
+      err instanceof ApiUnauthorizedError ||
+      err instanceof ApiSubscriptionExpiredError
+    ) {
       throw err;
     }
     if (
@@ -216,11 +264,51 @@ export async function fetchHealth(skipOfflineGuard = false): Promise<HealthRespo
   }
 }
 
+export interface AuthSetupStatus {
+  needsFirstAdminSetup: boolean;
+  totalUsers: number;
+  hasActiveKeys: boolean;
+}
+
+export async function fetchAuthSetupStatus(): Promise<AuthSetupStatus> {
+  try {
+    const res = await requestJson<Partial<AuthSetupStatus>>('/api/auth/setup-status', {
+      skipOfflineGuard: true,
+    });
+    return {
+      needsFirstAdminSetup: Boolean(res.needsFirstAdminSetup),
+      totalUsers: Number(res.totalUsers ?? 0),
+      hasActiveKeys: Boolean(res.hasActiveKeys),
+    };
+  } catch {
+    return {
+      needsFirstAdminSetup: false,
+      totalUsers: 0,
+      hasActiveKeys: false,
+    };
+  }
+}
+
+export async function bootstrapFirstActivationKey(): Promise<string> {
+  const res = await requestJson<{ activationKey?: unknown }>(
+    '/api/auth/bootstrap-first-key',
+    {
+      method: 'POST',
+      skipOfflineGuard: true,
+    }
+  );
+  if (typeof res.activationKey !== 'string' || !res.activationKey.trim()) {
+    throw new Error('Não foi possível gerar a chave inicial.');
+  }
+  return res.activationKey;
+}
+
 export async function registerAccount(payload: {
   full_name: string;
   email: string;
   username: string;
   password: string;
+  activation_key: string;
 }): Promise<AuthResponse> {
   const res = await requestJson<Partial<AuthResponse>>('/api/auth/register', {
     method: 'POST',
@@ -252,6 +340,24 @@ export async function loginAccount(payload: {
   return { token: res.token, user };
 }
 
+export async function renewSubscription(payload: {
+  identifier: string;
+  password: string;
+  activation_key: string;
+}): Promise<AuthResponse> {
+  const res = await requestJson<Partial<AuthResponse>>('/api/auth/renew', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    skipOfflineGuard: true,
+  });
+  if (typeof res.token !== 'string' || !isPlainRecord(res.user)) {
+    throw new Error('Resposta inválida ao renovar assinatura.');
+  }
+  const user = res.user as unknown as AuthUser;
+  setAuthToken(res.token);
+  return { token: res.token, user };
+}
+
 export async function fetchCurrentUser(): Promise<AuthUser> {
   const res = await requestJson<{ user?: unknown }>('/api/auth/me', {
     skipOfflineGuard: true,
@@ -273,6 +379,45 @@ export async function logoutAccount(): Promise<void> {
   } finally {
     clearAuthToken();
   }
+}
+
+export async function fetchAdminActivationKeys(): Promise<ActivationKeyRecord[]> {
+  const res = await requestJson<{ keys?: unknown }>('/api/admin/activation-keys', {
+    skipOfflineGuard: true,
+  });
+  return Array.isArray(res.keys) ? (res.keys as ActivationKeyRecord[]) : [];
+}
+
+export async function createAdminActivationKeys(payload: {
+  count?: number;
+  duration_days?: number;
+  max_uses?: number;
+  plan_name?: string;
+}): Promise<GeneratedActivationKey[]> {
+  const res = await requestJson<{ keys?: unknown }>('/api/admin/activation-keys', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    skipOfflineGuard: true,
+  });
+  return Array.isArray(res.keys) ? (res.keys as GeneratedActivationKey[]) : [];
+}
+
+export async function toggleAdminActivationKey(
+  id: string,
+  is_active: boolean
+): Promise<ActivationKeyRecord> {
+  const res = await requestJson<{ key?: unknown }>(
+    `/api/admin/activation-keys/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ is_active }),
+      skipOfflineGuard: true,
+    }
+  );
+  if (!isPlainRecord(res.key)) {
+    throw new Error('Resposta inválida ao atualizar chave.');
+  }
+  return res.key as unknown as ActivationKeyRecord;
 }
 
 export async function fetchPresets(): Promise<DbPresetRecord[]> {

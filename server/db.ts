@@ -200,8 +200,28 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
             email TEXT NOT NULL UNIQUE,
             username TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
+            is_admin BOOLEAN NOT NULL DEFAULT FALSE,
+            subscription_status TEXT NOT NULL DEFAULT 'active',
+            subscription_expires_at TIMESTAMPTZ,
+            activation_key_id TEXT,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+
+          CREATE TABLE IF NOT EXISTS painelfix_activation_keys (
+            id TEXT PRIMARY KEY,
+            key_hash TEXT NOT NULL UNIQUE,
+            key_hint TEXT NOT NULL DEFAULT '',
+            plan_name TEXT NOT NULL DEFAULT 'Assinatura Mensal',
+            duration_days INTEGER NOT NULL DEFAULT 30,
+            max_uses INTEGER NOT NULL DEFAULT 1,
+            uses_count INTEGER NOT NULL DEFAULT 0,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            expires_at TIMESTAMPTZ,
+            created_by TEXT,
+            redeemed_by_user_id TEXT,
+            redeemed_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
 
           CREATE TABLE IF NOT EXISTS painelfix_sessions (
@@ -278,12 +298,19 @@ export async function ensureDatabaseSchema(): Promise<boolean> {
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
 
+          ALTER TABLE painelfix_users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE;
+          ALTER TABLE painelfix_users ADD COLUMN IF NOT EXISTS subscription_status TEXT NOT NULL DEFAULT 'active';
+          ALTER TABLE painelfix_users ADD COLUMN IF NOT EXISTS subscription_expires_at TIMESTAMPTZ;
+          ALTER TABLE painelfix_users ADD COLUMN IF NOT EXISTS activation_key_id TEXT;
+
           ALTER TABLE painelfix_presets ADD COLUMN IF NOT EXISTS user_id TEXT;
           ALTER TABLE painelfix_fonts ADD COLUMN IF NOT EXISTS user_id TEXT;
           ALTER TABLE painelfix_signs ADD COLUMN IF NOT EXISTS user_id TEXT;
           ALTER TABLE painelfix_exports ADD COLUMN IF NOT EXISTS user_id TEXT;
           ALTER TABLE painelfix_revisions ADD COLUMN IF NOT EXISTS user_id TEXT;
 
+          CREATE INDEX IF NOT EXISTS idx_painelfix_activation_keys_hash ON painelfix_activation_keys(key_hash);
+          CREATE INDEX IF NOT EXISTS idx_painelfix_activation_keys_active ON painelfix_activation_keys(is_active, expires_at);
           CREATE INDEX IF NOT EXISTS idx_painelfix_presets_user ON painelfix_presets(user_id);
           CREATE INDEX IF NOT EXISTS idx_painelfix_fonts_user ON painelfix_fonts(user_id);
           CREATE INDEX IF NOT EXISTS idx_painelfix_signs_user ON painelfix_signs(user_id);

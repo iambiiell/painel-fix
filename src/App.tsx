@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ActivationKeysModal } from './components/ActivationKeysModal';
 import { AuthScreen } from './components/AuthScreen';
 import { CanvasPreview, CanvasToolMode } from './components/CanvasPreview';
 import { HeaderBar } from './components/HeaderBar';
@@ -39,6 +40,7 @@ import {
 } from './types/sign';
 import {
   ApiOfflineError,
+  ApiSubscriptionExpiredError,
   ApiUnauthorizedError,
   clearAuthToken,
   createExportRecord,
@@ -197,6 +199,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [guestLocalMode, setGuestLocalMode] = useState<boolean>(() => isForceOfflineMode());
   const [showAuthOverlay, setShowAuthOverlay] = useState<boolean>(false);
+  const [showKeysModal, setShowKeysModal] = useState<boolean>(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
   const hasLocalWorkspaceRef = useRef<boolean>(hasSavedLocalBatchWorkspace());
@@ -718,7 +721,10 @@ export default function App() {
         setLastSyncedAt(syncedTimestamp);
         setSyncError(null);
       } catch (err) {
-        if (err instanceof ApiUnauthorizedError) {
+        if (
+          err instanceof ApiUnauthorizedError ||
+          err instanceof ApiSubscriptionExpiredError
+        ) {
           handleUnauthorizedSession(err.message);
         } else if (err instanceof ApiOfflineError) {
           setSyncStatus('offline');
@@ -834,7 +840,10 @@ export default function App() {
         setLastSyncedAt(new Date().toISOString());
         setSyncError(null);
       } catch (err) {
-        if (err instanceof ApiUnauthorizedError) {
+        if (
+          err instanceof ApiUnauthorizedError ||
+          err instanceof ApiSubscriptionExpiredError
+        ) {
           handleUnauthorizedSession(err.message);
         } else if (err instanceof ApiOfflineError) {
           setSyncStatus('offline');
@@ -2226,6 +2235,7 @@ export default function App() {
     setCurrentUser(null);
     setGuestLocalMode(false);
     setShowAuthOverlay(false);
+    setShowKeysModal(false);
     setAuthNotice(null);
   };
 
@@ -2261,9 +2271,15 @@ export default function App() {
           setAuthNotice(null);
           setShowAuthOverlay(true);
         }}
+        onOpenActivationKeys={() => setShowKeysModal(true)}
         onLogout={handleLogout}
         onExportPng={() => void handleExportPng()}
         onExportZip={handleExportZip}
+      />
+
+      <ActivationKeysModal
+        open={showKeysModal}
+        onClose={() => setShowKeysModal(false)}
       />
 
       <main className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">

@@ -1,0 +1,15 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+# Mantém rotas /api/* separadas do fallback SPA para evitar respostas HTML inesperadas
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/:splat"
+  status = 200
+
+# Redirecionamento SPA padrão para todas as rotas do front-end
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

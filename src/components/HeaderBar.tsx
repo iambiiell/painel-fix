@@ -4,6 +4,7 @@ import {
   CloudOff,
   Download,
   FolderArchive,
+  KeyRound,
   Loader2,
   LogIn,
   LogOut,
@@ -21,6 +22,7 @@ interface HeaderBarProps {
   currentUser: AuthUser | null;
   onSyncNow: () => void;
   onOpenLogin: () => void;
+  onOpenActivationKeys: () => void;
   onLogout: () => void;
   onExportPng: () => void;
   onExportZip: () => void;
@@ -35,6 +37,7 @@ export function HeaderBar({
   currentUser,
   onSyncNow,
   onOpenLogin,
+  onOpenActivationKeys,
   onLogout,
   onExportPng,
   onExportZip,
@@ -45,6 +48,13 @@ export function HeaderBar({
         minute: '2-digit',
       })
     : null;
+
+  const remainingDays = (() => {
+    if (!currentUser?.subscription_expires_at) return null;
+    const ms = new Date(currentUser.subscription_expires_at).getTime() - Date.now();
+    if (!Number.isFinite(ms)) return null;
+    return Math.max(0, Math.ceil(ms / (1000 * 60 * 60 * 24)));
+  })();
 
   const statusLabel =
     syncStatus === 'syncing'
@@ -128,13 +138,29 @@ export function HeaderBar({
             <User className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span
               title={`${currentUser.full_name} (@${currentUser.username})`}
-              className="hidden sm:inline text-xs font-medium text-slate-200 max-w-[140px] truncate"
+              className="hidden sm:inline text-xs font-medium text-slate-200 max-w-[130px] truncate"
             >
               {currentUser.full_name}
             </span>
-            <span className="text-[11px] text-slate-400 hidden xl:inline">
-              @{currentUser.username}
-            </span>
+            {remainingDays !== null && !currentUser.is_admin && (
+              <span
+                title="Tempo restante da assinatura mensal"
+                className="hidden xl:inline text-[10px] px-1.5 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 whitespace-nowrap"
+              >
+                {remainingDays}d restantes
+              </span>
+            )}
+            {currentUser.is_admin && (
+              <button
+                type="button"
+                onClick={onOpenActivationKeys}
+                title="Gerenciar chaves de assinatura mensal"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <KeyRound className="w-3 h-3 shrink-0" />
+                <span className="hidden sm:inline">Chaves</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onLogout}

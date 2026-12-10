@@ -7,18 +7,24 @@ import {
   CloudOff,
   Eye,
   EyeOff,
+  KeyRound,
   Loader2,
   Lock,
   Mail,
+  Sparkles,
   User,
   UserPlus,
 } from 'lucide-react';
 import { AuthResponse } from '../types/sign';
 import {
   ApiOfflineError,
+  ApiSubscriptionExpiredError,
+  bootstrapFirstActivationKey,
+  fetchAuthSetupStatus,
   fetchHealth,
   loginAccount,
   registerAccount,
+  renewSubscription,
   setForceOfflineMode,
 } from '../utils/apiClient';
 
@@ -43,7 +49,13 @@ export function AuthScreen({
   const [email, setEmail] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [activationKey, setActivationKey] = useState('');
+  const [renewalKey, setRenewalKey] = useState('');
+  const [needsRenewal, setNeedsRenewal] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+
+  const [needsFirstAdminSetup, setNeedsFirstAdminSetup] = useState(false);
+  const [isGeneratingFirstKey, setIsGeneratingFirstKey] = useState(false);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(initialNotice);
@@ -53,7 +65,18 @@ export function AuthScreen({
     let active = true;
     fetchHealth(true)
       .then((h) => {
-        if (active) setServerOnline(Boolean(h.connected));
+        if (!active) return;
+        const connected = Boolean(h.connected);
+        setServerOnline(connected);
+        if (connected) {
+          fetchAuthSetupStatus()
+            .then((status) => {
+              if (active) {
+                setNeedsFirstAdminSetup(status.needsFirstAdminSetup);
+              }
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {
         if (active) setServerOnline(false);
@@ -68,6 +91,26 @@ export function AuthScreen({
     setErrorMessage(null);
     setPassword('');
     setShowPassword(false);
+    setNeedsRenewal(false);
+    setRenewalKey('');
+  };
+
+  const handleBootstrapFirstKey = async () => {
+    setErrorMessage(null);
+    setIsGeneratingFirstKey(true);
+    try {
+      const generated = await bootstrapFirstActivationKey();
+      setActivationKey(generated);
+      setNeedsFirstAdminSetup(false);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível gerar a chave inicial de administrador.'
+      );
+    } finally {
+      setIsGeneratingFirstKey(false);
+    }
   };
 
   const handleLoginSubmit = async (e: FormEvent) => {
@@ -77,18 +120,31 @@ export function AuthScreen({
       setErrorMessage('Preencha seu e-mail ou usuário e sua senha.');
       return;
     }
+    if (needsRenewal && !renewalKey.trim()) {
+      setErrorMessage('Informe a nova chave de ativação mensal para renovar.');
+      return;
+    }
 
     setErrorMessage(null);
     setIsSubmitting(true);
     setForceOfflineMode(false);
     try {
-      const auth = await loginAccount({
-        identifier: cleanId,
-        password,
-      });
+      const auth = needsRenewal
+        ? await renewSubscription({
+            identifier: cleanId,
+            password,
+            activation_key: renewalKey.trim().toUpperCase(),
+          })
+        : await loginAccount({
+            identifier: cleanId,
+            password,
+          });
       onAuthenticated(auth);
     } catch (err) {
-      if (err instanceof ApiOfflineError) {
+      if (err instanceof ApiSubscriptionExpiredError) {
+        setNeedsRenewal(true);
+        setErrorMessage(err.message);
+      } else if (err instanceof ApiOfflineError) {
         setServerOnline(false);
         setErrorMessage(
           'Servidor ou banco de dados indisponível no momento. Você pode continuar no modo local.'
@@ -108,6 +164,7 @@ export function AuthScreen({
     const cleanName = fullName.trim();
     const cleanEmail = email.trim().toLowerCase();
     const cleanUsername = username.trim().toLowerCase();
+    const cleanKey = activationKey.trim().toUpperCase();
 
     if (cleanName.length < 2) {
       setErrorMessage('Informe seu nome completo (mínimo 2 caracteres).');
@@ -127,6 +184,12 @@ export function AuthScreen({
       setErrorMessage('A senha deve ter pelo menos 6 caracteres.');
       return;
     }
+    if (cleanKey.length < 6) {
+      setErrorMessage(
+        'Informe uma chave de ativação mensal válida para criar sua conta.'
+      );
+      return;
+    }
 
     setErrorMessage(null);
     setIsSubmitting(true);
@@ -137,6 +200,7 @@ export function AuthScreen({
         email: cleanEmail,
         username: cleanUsername,
         password,
+        activation_key: cleanKey,
       });
       onAuthenticated(auth);
     } catch (err) {
@@ -185,7 +249,7 @@ export function AuthScreen({
                   ) : (
                     <CloudOff className="w-3.5 h-3.5 shrink-0" />
                   )}
-                  <span>{serverOnline ? 'Nuvem ativa' : 'Offline'}</span>
+                  <span>{serverOnline ? 'Nuvem ativa' : 'Modo Local'}</span>
                 </div>
               )}
             </div>
@@ -194,9 +258,9 @@ export function AuthScreen({
             <div className="mt-4 rounded-md border border-slate-800 bg-black px-3 py-2 flex items-center justify-between font-mono text-xs tracking-wider">
               <span className="text-amber-400 font-bold">001</span>
               <span className="text-amber-300 truncate mx-3">
-                PAINELFIX CLOUD SYNC
+                PAINELFIX ASSINATURA MENSAL
               </span>
-              <span className="text-[10px] text-amber-500/70">AIVEN</span>
+              <span className="text-[10px] text-amber-500/70">PRO</span>
             </div>
           </div>
 
@@ -296,6 +360,29 @@ export function AuthScreen({
                   </div>
                 </div>
 
+                {needsRenewal && (
+                  <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-2">
+                    <label
+                      htmlFor="login-renewal-key"
+                      className="block text-xs font-semibold text-amber-300"
+                    >
+                      Chave de ativação mensal para renovação
+                    </label>
+                    <div className="relative">
+                      <KeyRound className="w-4 h-4 text-amber-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        id="login-renewal-key"
+                        type="text"
+                        required
+                        value={renewalKey}
+                        onChange={(e) => setRenewalKey(e.target.value.toUpperCase())}
+                        placeholder="PFX-XXXX-XXXX-XXXX"
+                        className="w-full rounded-lg border border-amber-500/50 bg-slate-950 pl-9 pr-3 py-2 text-sm font-mono tracking-wider text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
+                  </div>
+                )}
+
                 <button
                   type="submit"
                   disabled={isSubmitting}
@@ -306,11 +393,17 @@ export function AuthScreen({
                   ) : (
                     <ArrowRight className="w-4 h-4" />
                   )}
-                  <span>{isSubmitting ? 'Entrando...' : 'Entrar no PainelFix'}</span>
+                  <span>
+                    {isSubmitting
+                      ? 'Validando...'
+                      : needsRenewal
+                        ? 'Renovar assinatura e entrar'
+                        : 'Entrar no PainelFix'}
+                  </span>
                 </button>
               </form>
             ) : (
-              <form onSubmit={handleRegisterSubmit} className="space-y-3.5">
+              <form onSubmit={handleRegisterSubmit} className="space-y-3">
                 <div>
                   <label
                     htmlFor="reg-fullname"
@@ -375,7 +468,7 @@ export function AuthScreen({
                       className="w-full rounded-lg border border-slate-700/90 bg-slate-950/90 pl-9 pr-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
                     />
                   </div>
-                  <p className="text-[11px] text-slate-500 mt-1">
+                  <p className="text-[11px] text-slate-500 mt-0.5">
                     3 a 32 caracteres: letras, números, ponto, underline ou hífen.
                   </p>
                 </div>
@@ -415,6 +508,55 @@ export function AuthScreen({
                   </div>
                 </div>
 
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label
+                      htmlFor="reg-activation-key"
+                      className="block text-xs font-medium text-amber-300"
+                    >
+                      Chave de ativação (assinatura mensal)
+                    </label>
+                    <span className="text-[10px] text-slate-400">Validade: 30 dias</span>
+                  </div>
+                  <div className="relative">
+                    <KeyRound className="w-4 h-4 text-amber-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="reg-activation-key"
+                      type="text"
+                      autoComplete="off"
+                      required
+                      value={activationKey}
+                      onChange={(e) => setActivationKey(e.target.value.toUpperCase())}
+                      placeholder="PFX-XXXX-XXXX-XXXX"
+                      className="w-full rounded-lg border border-amber-500/40 bg-slate-950/90 pl-9 pr-3 py-2 text-sm font-mono tracking-wider text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    Necessária para liberar o acesso ao sistema mediante assinatura mensal.
+                  </p>
+
+                  {needsFirstAdminSetup && (
+                    <div className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5 flex items-center justify-between gap-2">
+                      <p className="text-[11px] text-amber-200/90 leading-snug">
+                        Primeiro acesso do administrador: gere sua chave inicial única.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void handleBootstrapFirstKey()}
+                        disabled={isGeneratingFirstKey}
+                        className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-[11px] font-semibold text-amber-200 cursor-pointer disabled:opacity-50"
+                      >
+                        {isGeneratingFirstKey ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3 h-3" />
+                        )}
+                        <span>Gerar 1ª chave</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
                 <button
                   type="submit"
                   disabled={isSubmitting}
@@ -426,7 +568,7 @@ export function AuthScreen({
                     <UserPlus className="w-4 h-4" />
                   )}
                   <span>
-                    {isSubmitting ? 'Criando conta...' : 'Criar conta e entrar'}
+                    {isSubmitting ? 'Ativando conta...' : 'Ativar assinatura e criar conta'}
                   </span>
                 </button>
               </form>
@@ -436,14 +578,19 @@ export function AuthScreen({
               <button
                 type="button"
                 onClick={onContinueLocal}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-900/70 hover:bg-slate-800 text-slate-300 text-xs font-medium py-2 px-3 transition-colors cursor-pointer"
+                className={`w-full inline-flex items-center justify-center gap-2 rounded-lg border text-xs font-medium py-2 px-3 transition-colors cursor-pointer ${
+                  serverOnline === false
+                    ? 'border-amber-500/50 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200'
+                    : 'border-slate-700 bg-slate-900/70 hover:bg-slate-800 text-slate-300'
+                }`}
               >
                 <CloudOff className="w-3.5 h-3.5 text-slate-400" />
                 <span>Continuar no modo local (offline)</span>
               </button>
               <p className="text-[11px] text-center text-slate-500 leading-relaxed">
-                Ao entrar com sua conta, todos os letreiros, edições salvas, fontes e
-                presets ficam protegidos na nuvem para acesso em outros dispositivos.
+                {serverOnline === false
+                  ? 'Sem conexão com a API no momento — o modo local salva seus letreiros e edições diretamente neste navegador.'
+                  : 'Com sua assinatura mensal ativa, seus letreiros, fontes, edições e presets sincronizam na nuvem em qualquer dispositivo.'}
               </p>
             </div>
           </div>

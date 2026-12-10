@@ -330,6 +330,9 @@ export interface AuthUser {
   full_name: string;
   email: string;
   username: string;
+  is_admin?: boolean;
+  subscription_status?: string;
+  subscription_expires_at?: string | null;
   created_at?: string;
 }
 
@@ -337,4 +340,25 @@ export interface AuthResponse {
   token: string;
   user: AuthUser;
 }
+
+export interface ActivationKeyRecord {
+  id: string;
+  key_hint: string;
+  plan_name: string;
+  duration_days: number;
+  max_uses: number;
+  uses_count: number;
+  is_active: boolean;
+  expires_at?: string | null;
+  redeemed_by_user_id?: string | null;
+  redeemed_username?: string | null;
+  redeemed_email?: string | null;
+  redeemed_at?: string | null;
+  created_at: string;
+}
+
+export interface GeneratedActivationKey extends ActivationKeyRecord {
+  activationKey: string;
+}
+
 

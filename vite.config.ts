@@ -2,16 +2,56 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import { fileURLToPath } from 'url';
+import { defineConfig } from 'vite';
+
+const ROOT_DIR =
+  typeof import.meta.dirname === 'string'
+    ? import.meta.dirname
+    : path.dirname(fileURLToPath(import.meta.url));
+
+const NODE_ONLY_MODULES = new Set([
+  'pg',
+  'pg-native',
+  'express',
+  'dotenv',
+  'dotenv/config',
+  'fs',
+  'fs/promises',
+  'net',
+  'tls',
+  'dns',
+  'child_process',
+  'cluster',
+  'dgram',
+  'http2',
+  'readline',
+]);
 
 export default defineConfig(() => {
   return {
+    base: '/',
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'block-node-modules-in-client',
+        enforce: 'pre',
+        resolveId(source, importer) {
+          if (!importer) return null;
+          const normalizedImporter = path.resolve(importer);
+          const srcDir = path.resolve(ROOT_DIR, 'src') + path.sep;
+          if (!normalizedImporter.startsWith(srcDir)) return null;
+          if (NODE_ONLY_MODULES.has(source) || source.startsWith('node:')) {
+            throw new Error(
+              `[PainelFix] Módulo exclusivo de servidor ("${source}") não pode ser importado no front-end (${importer}).`
+            );
+          }
+          return null;
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
+      // "/src/assets/images/..." still resolve in production builds.
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
@@ -19,18 +59,42 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(ROOT_DIR, 'dist');
+          const srcAssets = path.resolve(ROOT_DIR, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+            fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
           }
         },
       },
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': ROOT_DIR,
+      },
+    },
+    optimizeDeps: {
+      exclude: ['pg', 'pg-native', 'express', 'dotenv', 'fs', 'net', 'tls', 'dns'],
+    },
+    build: {
+      outDir: 'dist',
+      assetsDir: 'assets',
+      emptyOutDir: true,
+      rollupOptions: {
+        external: [
+          'pg',
+          'pg-native',
+          'express',
+          'dotenv',
+          'dotenv/config',
+          'fs',
+          'fs/promises',
+          'net',
+          'tls',
+          'dns',
+          'child_process',
+          /^node:/,
+        ],
       },
     },
     server: {

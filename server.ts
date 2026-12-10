@@ -20,6 +20,9 @@ interface AuthUserRecord {
   full_name: string;
   email: string;
   username: string;
+  is_admin?: boolean;
+  subscription_status?: string;
+  subscription_expires_at?: string | null;
   created_at?: string;
 }
 
@@ -124,7 +127,8 @@ async function requireAuth(
   try {
     const result = await pool.query(
       `
-        SELECT u.id, u.full_name, u.email, u.username, u.created_at
+        SELECT u.id, u.full_name, u.email, u.username, u.is_admin,
+               u.subscription_status, u.subscription_expires_at, u.created_at
         FROM painelfix_sessions s
         INNER JOIN painelfix_users u ON u.id = s.user_id
         WHERE s.token_hash = $1 AND s.expires_at > NOW()
@@ -136,7 +140,15 @@ async function requireAuth(
       res.status(401).json({ error: 'Sessão inválida ou expirada. Faça login novamente.' });
       return;
     }
-    req.authUser = result.rows[0] as AuthUserRecord;
+    const userRow = result.rows[0] as AuthUserRecord;
+    if (isSubscriptionExpired(userRow)) {
+      res.status(403).json({
+        error: 'Sua assinatura mensal expirou. Renove com uma nova chave de ativação.',
+        subscriptionExpired: true,
+      });
+      return;
+    }
+    req.authUser = userRow;
     next();
   } catch (err) {
     res.status(500).json({
@@ -153,6 +165,200 @@ function isValidUsername(username: string): boolean {
   return /^[a-zA-Z0-9._-]{3,32}$/.test(username);
 }
 
+function normalizeActivationKey(raw: string): string {
+  return raw.trim().toUpperCase().replace(/\s+/g, '');
+}
+
+function hashActivationKey(normalizedKey: string): string {
+  return crypto.createHash('sha256').update(normalizedKey).digest('hex');
+}
+
+function generateActivationKeyString(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const group = () => {
+    const bytes = crypto.randomBytes(4);
+    let out = '';
+    for (let i = 0; i < 4; i++) {
+      out += alphabet[bytes[i] % alphabet.length];
+    }
+    return out;
+  };
+  return `PFX-${group()}-${group()}-${group()}`;
+}
+
+function buildKeyHint(normalizedKey: string): string {
+  const tail = normalizedKey.slice(-4);
+  return `PFX-****-****-${tail}`;
+}
+
+function timingSafeSecretEquals(candidate: string, expected: string): boolean {
+  if (!candidate || !expected) return false;
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function matchesEnvSignupKey(normalizedKey: string): boolean {
+  const rawList = [
+    process.env.PAINELFIX_SIGNUP_ACTIVATION_KEYS ?? '',
+    process.env.PAINELFIX_MASTER_ACTIVATION_KEY ?? '',
+  ]
+    .join(',')
+    .split(',')
+    .map((k) => normalizeActivationKey(k))
+    .filter((k) => k.length > 0);
+
+  return rawList.some((expected) => timingSafeSecretEquals(normalizedKey, expected));
+}
+
+function isSubscriptionExpired(user: {
+  is_admin?: boolean;
+  subscription_status?: string;
+  subscription_expires_at?: string | Date | null;
+}): boolean {
+  if (user.is_admin) return false;
+  if (user.subscription_status && user.subscription_status !== 'active') return true;
+  if (!user.subscription_expires_at) return false;
+  const expTime = new Date(user.subscription_expires_at).getTime();
+  return Number.isFinite(expTime) && expTime <= Date.now();
+}
+
+class ActivationKeyError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function validateAndConsumeActivationKey(
+  client: { query: (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }> },
+  rawKey: string,
+  userId: string
+): Promise<{ keyId: string; planName: string; durationDays: number }> {
+  const normalized = normalizeActivationKey(rawKey);
+  if (normalized.length < 6 || normalized.length > 80) {
+    throw new ActivationKeyError(400, 'Informe uma chave de ativação mensal válida.');
+  }
+
+  if (matchesEnvSignupKey(normalized)) {
+    return {
+      keyId: 'env-monthly-key',
+      planName: 'Assinatura Mensal',
+      durationDays: 30,
+    };
+  }
+
+  const keyHash = hashActivationKey(normalized);
+  const found = await client.query(
+    `
+      SELECT id, plan_name, duration_days, max_uses, uses_count, is_active, expires_at
+      FROM painelfix_activation_keys
+      WHERE key_hash = $1
+      LIMIT 1
+      FOR UPDATE
+    `,
+    [keyHash]
+  );
+
+  if (found.rows.length === 0) {
+    throw new ActivationKeyError(400, 'Chave de ativação inválida ou não encontrada.');
+  }
+
+  const row = found.rows[0];
+  if (!row.is_active) {
+    throw new ActivationKeyError(403, 'Esta chave de ativação foi desativada.');
+  }
+  if (row.expires_at && new Date(String(row.expires_at)).getTime() <= Date.now()) {
+    throw new ActivationKeyError(403, 'Esta chave de ativação expirou.');
+  }
+  const usesCount = Number(row.uses_count ?? 0);
+  const maxUses = Number(row.max_uses ?? 1);
+  if (usesCount >= maxUses) {
+    throw new ActivationKeyError(409, 'Esta chave de ativação já foi utilizada.');
+  }
+
+  await client.query(
+    `
+      UPDATE painelfix_activation_keys
+      SET uses_count = uses_count + 1,
+          redeemed_by_user_id = $2,
+          redeemed_at = NOW()
+      WHERE id = $1
+    `,
+    [row.id, userId]
+  );
+
+  return {
+    keyId: String(row.id),
+    planName: typeof row.plan_name === 'string' ? row.plan_name : 'Assinatura Mensal',
+    durationDays: Math.max(1, Math.min(3650, Number(row.duration_days ?? 30))),
+  };
+}
+
+async function requireAdminAccess(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+) {
+  const pool = await requireDb(req, res);
+  if (!pool) return;
+
+  const adminHeader = asString(req.headers['x-admin-key']).trim();
+  const configuredAdminSecret = (process.env.PAINELFIX_ADMIN_KEY ?? '').trim();
+  if (
+    configuredAdminSecret.length > 0 &&
+    adminHeader.length > 0 &&
+    timingSafeSecretEquals(adminHeader, configuredAdminSecret)
+  ) {
+    req.authUser = {
+      id: 'env-admin',
+      full_name: 'Administrador PainelFix',
+      email: 'admin@painelfix.local',
+      username: 'admin',
+      is_admin: true,
+    };
+    next();
+    return;
+  }
+
+  const rawToken = extractBearerToken(req);
+  if (!rawToken) {
+    res.status(401).json({ error: 'Acesso restrito ao administrador.' });
+    return;
+  }
+
+  const tokenHash = hashSessionToken(rawToken);
+  try {
+    const result = await pool.query(
+      `
+        SELECT u.id, u.full_name, u.email, u.username, u.is_admin,
+               u.subscription_status, u.subscription_expires_at, u.created_at
+        FROM painelfix_sessions s
+        INNER JOIN painelfix_users u ON u.id = s.user_id
+        WHERE s.token_hash = $1 AND s.expires_at > NOW()
+        LIMIT 1
+      `,
+      [tokenHash]
+    );
+    if (result.rows.length === 0) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    const userRow = result.rows[0] as AuthUserRecord;
+    if (!userRow.is_admin) {
+      res.status(403).json({ error: 'Permissão de administrador necessária.' });
+      return;
+    }
+    req.authUser = userRow;
+    next();
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Erro ao verificar permissão administrativa.',
+    });
+  }
+}
+
 function createApiRouter(): express.Router {
   const router = express.Router();
 
@@ -166,8 +372,101 @@ function createApiRouter(): express.Router {
   });
 
   // ---------------------------------------------------------------------------
-  // 0. Authentication (painelfix_users & painelfix_sessions)
+  // 0. Authentication & Monthly Activation Keys
   // ---------------------------------------------------------------------------
+  router.get('/auth/setup-status', async (_req: Request, res: Response) => {
+    const pool = await requireDb(_req, res);
+    if (!pool) return;
+
+    try {
+      const [usersRes, keysRes] = await Promise.all([
+        pool.query(`SELECT COUNT(*)::int AS total FROM painelfix_users`),
+        pool.query(
+          `SELECT COUNT(*)::int AS total FROM painelfix_activation_keys WHERE is_active = TRUE AND uses_count < max_uses`
+        ),
+      ]);
+      const totalUsers = Number(usersRes.rows[0]?.total ?? 0);
+      const activeKeys = Number(keysRes.rows[0]?.total ?? 0);
+      const hasEnvKeys =
+        Boolean((process.env.PAINELFIX_SIGNUP_ACTIVATION_KEYS ?? '').trim()) ||
+        Boolean((process.env.PAINELFIX_MASTER_ACTIVATION_KEY ?? '').trim()) ||
+        Boolean((process.env.PAINELFIX_ADMIN_KEY ?? '').trim());
+
+      res.json({
+        needsFirstAdminSetup: totalUsers === 0 && activeKeys === 0 && !hasEnvKeys,
+        totalUsers,
+        hasActiveKeys: activeKeys > 0 || hasEnvKeys,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erro ao verificar status inicial.',
+      });
+    }
+  });
+
+  router.post('/auth/bootstrap-first-key', async (req: Request, res: Response) => {
+    const pool = await requireDb(req, res);
+    if (!pool) return;
+
+    const configuredAdminSecret = (process.env.PAINELFIX_ADMIN_KEY ?? '').trim();
+    if (configuredAdminSecret.length > 0) {
+      const adminHeader = asString(req.headers['x-admin-key']).trim();
+      if (!timingSafeSecretEquals(adminHeader, configuredAdminSecret)) {
+        res.status(403).json({
+          error: 'PAINELFIX_ADMIN_KEY está configurada no servidor. Use a chave administrativa.',
+        });
+        return;
+      }
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT pg_advisory_xact_lock(948271)`);
+
+      const [usersRes, keysRes] = await Promise.all([
+        client.query(`SELECT COUNT(*)::int AS total FROM painelfix_users`),
+        client.query(`SELECT COUNT(*)::int AS total FROM painelfix_activation_keys`),
+      ]);
+      if (
+        Number(usersRes.rows[0]?.total ?? 0) > 0 ||
+        Number(keysRes.rows[0]?.total ?? 0) > 0
+      ) {
+        await client.query('ROLLBACK');
+        res.status(409).json({
+          error: 'A configuração inicial já foi concluída. Solicite uma chave mensal ao administrador.',
+        });
+        return;
+      }
+
+      const rawKey = generateActivationKeyString();
+      const keyId = `key-${crypto.randomUUID()}`;
+      const inserted = await client.query(
+        `
+          INSERT INTO painelfix_activation_keys (
+            id, key_hash, key_hint, plan_name, duration_days, max_uses, is_active, created_by
+          )
+          VALUES ($1, $2, $3, 'Assinatura Mensal (Admin Inicial)', 30, 1, TRUE, 'bootstrap')
+          RETURNING id, key_hint, plan_name, duration_days, created_at
+        `,
+        [keyId, hashActivationKey(rawKey), buildKeyHint(rawKey)]
+      );
+
+      await client.query('COMMIT');
+      res.status(201).json({
+        activationKey: rawKey,
+        record: inserted.rows[0],
+      });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erro ao gerar chave inicial.',
+      });
+    } finally {
+      client.release();
+    }
+  });
+
   router.post('/auth/register', async (req: Request, res: Response) => {
     const pool = await requireDb(req, res);
     if (!pool) return;
@@ -182,6 +481,7 @@ function createApiRouter(): express.Router {
     const email = asString(body.email).trim().toLowerCase();
     const username = asString(body.username).trim().toLowerCase();
     const password = asString(body.password);
+    const activationKey = asString(body.activation_key).trim();
 
     if (fullName.length < 2 || fullName.length > 120) {
       res.status(400).json({ error: 'Informe seu nome completo (mínimo 2 caracteres).' });
@@ -199,6 +499,12 @@ function createApiRouter(): express.Router {
     }
     if (password.length < 6 || password.length > 128) {
       res.status(400).json({ error: 'A senha deve ter entre 6 e 128 caracteres.' });
+      return;
+    }
+    if (!activationKey) {
+      res.status(400).json({
+        error: 'Informe sua chave de ativação mensal para concluir o cadastro.',
+      });
       return;
     }
 
@@ -230,15 +536,32 @@ function createApiRouter(): express.Router {
       const isFirstUser = Number(countRes.rows[0]?.total ?? 0) === 0;
 
       const userId = `usr-${crypto.randomUUID()}`;
+      const consumedKey = await validateAndConsumeActivationKey(client, activationKey, userId);
       const passwordHash = hashPassword(password);
 
       const inserted = await client.query(
         `
-          INSERT INTO painelfix_users (id, full_name, email, username, password_hash)
-          VALUES ($1, $2, $3, $4, $5)
-          RETURNING id, full_name, email, username, created_at
+          INSERT INTO painelfix_users (
+            id, full_name, email, username, password_hash,
+            is_admin, subscription_status, subscription_expires_at, activation_key_id
+          )
+          VALUES (
+            $1, $2, $3, $4, $5,
+            $6, 'active', NOW() + make_interval(days => $7), $8
+          )
+          RETURNING id, full_name, email, username, is_admin,
+                    subscription_status, subscription_expires_at, created_at
         `,
-        [userId, fullName, email, username, passwordHash]
+        [
+          userId,
+          fullName,
+          email,
+          username,
+          passwordHash,
+          isFirstUser,
+          consumedKey.durationDays,
+          consumedKey.keyId,
+        ]
       );
 
       // If this is the first user account created, adopt legacy pre-auth records
@@ -282,6 +605,10 @@ function createApiRouter(): express.Router {
       });
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
+      if (err instanceof ActivationKeyError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Erro ao criar conta.',
       });
@@ -311,7 +638,8 @@ function createApiRouter(): express.Router {
     try {
       const result = await pool.query(
         `
-          SELECT id, full_name, email, username, password_hash, created_at
+          SELECT id, full_name, email, username, password_hash,
+                 is_admin, subscription_status, subscription_expires_at, created_at
           FROM painelfix_users
           WHERE LOWER(email) = $1 OR LOWER(username) = $1
           LIMIT 1
@@ -330,6 +658,15 @@ function createApiRouter(): express.Router {
         return;
       }
 
+      if (isSubscriptionExpired(userRow)) {
+        res.status(403).json({
+          error:
+            'Sua assinatura mensal expirou. Insira uma nova chave de ativação para renovar o acesso.',
+          subscriptionExpired: true,
+        });
+        return;
+      }
+
       const rawToken = await createSessionForUser(pool, userRow.id);
       res.json({
         token: rawToken,
@@ -338,6 +675,9 @@ function createApiRouter(): express.Router {
           full_name: userRow.full_name,
           email: userRow.email,
           username: userRow.username,
+          is_admin: Boolean(userRow.is_admin),
+          subscription_status: userRow.subscription_status ?? 'active',
+          subscription_expires_at: userRow.subscription_expires_at ?? null,
           created_at: userRow.created_at,
         },
       });
@@ -345,6 +685,104 @@ function createApiRouter(): express.Router {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Erro ao autenticar.',
       });
+    }
+  });
+
+  router.post('/auth/renew', async (req: Request, res: Response) => {
+    const pool = await requireDb(req, res);
+    if (!pool) return;
+
+    const body = req.body;
+    if (!isPlainObject(body)) {
+      res.status(400).json({ error: 'Dados de renovação inválidos.' });
+      return;
+    }
+
+    const identifier = asString(body.identifier).trim().toLowerCase();
+    const password = asString(body.password);
+    const activationKey = asString(body.activation_key).trim();
+
+    if (!identifier || !password || !activationKey) {
+      res.status(400).json({
+        error: 'Informe e-mail/usuário, senha e a nova chave de ativação.',
+      });
+      return;
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(
+        `
+          SELECT id, full_name, email, username, password_hash,
+                 is_admin, subscription_status, subscription_expires_at, created_at
+          FROM painelfix_users
+          WHERE LOWER(email) = $1 OR LOWER(username) = $1
+          LIMIT 1
+          FOR UPDATE
+        `,
+        [identifier]
+      );
+
+      if (result.rows.length === 0) {
+        await client.query('ROLLBACK');
+        res.status(401).json({ error: 'E-mail/usuário ou senha incorretos.' });
+        return;
+      }
+
+      const userRow = result.rows[0];
+      if (!verifyPassword(password, String(userRow.password_hash ?? ''))) {
+        await client.query('ROLLBACK');
+        res.status(401).json({ error: 'E-mail/usuário ou senha incorretos.' });
+        return;
+      }
+
+      const consumedKey = await validateAndConsumeActivationKey(
+        client,
+        activationKey,
+        String(userRow.id)
+      );
+
+      const updated = await client.query(
+        `
+          UPDATE painelfix_users
+          SET subscription_status = 'active',
+              subscription_expires_at = GREATEST(COALESCE(subscription_expires_at, NOW()), NOW()) + make_interval(days => $2),
+              activation_key_id = $3,
+              updated_at = NOW()
+          WHERE id = $1
+          RETURNING id, full_name, email, username, is_admin,
+                    subscription_status, subscription_expires_at, created_at
+        `,
+        [userRow.id, consumedKey.durationDays, consumedKey.keyId]
+      );
+
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashSessionToken(rawToken);
+      await client.query(
+        `
+          INSERT INTO painelfix_sessions (token_hash, user_id, expires_at)
+          VALUES ($1, $2, NOW() + INTERVAL '30 days')
+        `,
+        [tokenHash, userRow.id]
+      );
+
+      await client.query('COMMIT');
+      res.json({
+        token: rawToken,
+        user: updated.rows[0],
+      });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      if (err instanceof ActivationKeyError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erro ao renovar assinatura.',
+      });
+    } finally {
+      client.release();
     }
   });
 
@@ -365,6 +803,142 @@ function createApiRouter(): express.Router {
     }
     res.json({ ok: true });
   });
+
+  // ---------------------------------------------------------------------------
+  // 0.5 Admin Activation Key Management (painelfix_activation_keys)
+  // ---------------------------------------------------------------------------
+  router.get(
+    '/admin/activation-keys',
+    requireAdminAccess,
+    async (_req: AuthenticatedRequest, res: Response) => {
+      const pool = await requireDb(_req, res);
+      if (!pool) return;
+      try {
+        const result = await pool.query(
+          `
+            SELECT k.id, k.key_hint, k.plan_name, k.duration_days, k.max_uses,
+                   k.uses_count, k.is_active, k.expires_at, k.redeemed_by_user_id,
+                   k.redeemed_at, k.created_at,
+                   u.username AS redeemed_username, u.email AS redeemed_email
+            FROM painelfix_activation_keys k
+            LEFT JOIN painelfix_users u ON u.id = k.redeemed_by_user_id
+            ORDER BY k.created_at DESC
+            LIMIT 100
+          `
+        );
+        res.json({ keys: result.rows });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Erro ao listar chaves de ativação.',
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/admin/activation-keys',
+    requireAdminAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const pool = await requireDb(req, res);
+      if (!pool || !req.authUser) return;
+
+      const body = isPlainObject(req.body) ? req.body : {};
+      const count = asInt(body.count, 1, 1, 20);
+      const durationDays = asInt(body.duration_days, 30, 1, 365);
+      const maxUses = asInt(body.max_uses, 1, 1, 500);
+      const planName =
+        asString(body.plan_name, 'Assinatura Mensal').trim().slice(0, 80) ||
+        'Assinatura Mensal';
+
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const created: Array<{
+          id: string;
+          activationKey: string;
+          key_hint: string;
+          plan_name: string;
+          duration_days: number;
+          max_uses: number;
+          created_at: string;
+        }> = [];
+
+        for (let i = 0; i < count; i++) {
+          const rawKey = generateActivationKeyString();
+          const id = `key-${crypto.randomUUID()}`;
+          const inserted = await client.query(
+            `
+              INSERT INTO painelfix_activation_keys (
+                id, key_hash, key_hint, plan_name, duration_days, max_uses, is_active, created_by
+              )
+              VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7)
+              RETURNING id, key_hint, plan_name, duration_days, max_uses, created_at
+            `,
+            [
+              id,
+              hashActivationKey(rawKey),
+              buildKeyHint(rawKey),
+              planName,
+              durationDays,
+              maxUses,
+              req.authUser.id,
+            ]
+          );
+          created.push({
+            ...inserted.rows[0],
+            activationKey: rawKey,
+          });
+        }
+
+        await client.query('COMMIT');
+        res.status(201).json({ keys: created });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Erro ao gerar chaves de ativação.',
+        });
+      } finally {
+        client.release();
+      }
+    }
+  );
+
+  router.patch(
+    '/admin/activation-keys/:id',
+    requireAdminAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const pool = await requireDb(req, res);
+      if (!pool) return;
+
+      const keyId = asString(req.params.id).trim();
+      const body = isPlainObject(req.body) ? req.body : {};
+      if (!keyId || typeof body.is_active !== 'boolean') {
+        res.status(400).json({ error: 'Informe is_active (boolean) para atualizar a chave.' });
+        return;
+      }
+
+      try {
+        const updated = await pool.query(
+          `
+            UPDATE painelfix_activation_keys
+            SET is_active = $2
+            WHERE id = $1
+            RETURNING id, key_hint, plan_name, duration_days, max_uses, uses_count, is_active, created_at
+          `,
+          [keyId, body.is_active]
+        );
+        if (updated.rows.length === 0) {
+          res.status(404).json({ error: 'Chave não encontrada.' });
+          return;
+        }
+        res.json({ key: updated.rows[0] });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Erro ao atualizar chave.',
+        });
+      }
+    }
+  );
 
   // ---------------------------------------------------------------------------
   // 1. painelfix_presets (Auth Required)
@@ -1425,6 +1999,37 @@ function createApiRouter(): express.Router {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
+
+  const allowedOrigins = new Set(
+    [
+      ...(process.env.CORS_ALLOWED_ORIGINS ?? '').split(','),
+      process.env.APP_URL ?? '',
+    ]
+      .map((o) => o.trim().replace(/\/+$/, ''))
+      .filter((o) => o.length > 0 && o !== '*')
+  );
+
+  app.use('/api', (req, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Admin-Key'
+      );
+      res.setHeader(
+        'Access-Control-Allow-Methods',
+        'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+      );
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use('/api', createApiRouter());
 
   if (process.env.NODE_ENV === 'production') {
